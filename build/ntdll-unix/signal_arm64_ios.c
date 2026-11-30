@@ -44,6 +44,7 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach-o/loader.h>
 #include <sys/sysctl.h>
 
 /* iOS-Madeira ml674: XZR/WZR AS A STORE SOURCE MUST READ ZERO.
@@ -8875,6 +8876,124 @@ static void ios_install_task_exception_port(void)
  * Every call registers the thread and sets its exception ports. */
 static int ios_pc_in_app_text( uint64_t pc );
 
+/* NtContinueNative can retry an instruction in the app or a system dylib. A
+ * dyld lookup on the faulting thread (or while its loader is suspended) can
+ * deadlock. Cache only dyld's executable ARM64 text, never a whole image or
+ * shared-cache reservation. Wine's PE views do not participate in these
+ * notifications. Unload invalidates the range before dyld releases the VA.
+ *
+ * Only notifications take the mutex. Blocks live for the process lifetime
+ * and vacant slots are reused. The per-slot sequence prevents a reader from
+ * combining endpoints from different mappings during reuse. A reader never
+ * waits for an interrupted notification. */
+struct ios_macho_text_range
+{
+    uintptr_t lo, hi;
+    uint64_t seq;
+};
+
+struct ios_macho_text_block
+{
+    struct ios_macho_text_block *next;
+    struct ios_macho_text_range ranges[64];
+};
+
+static struct ios_macho_text_block ios_first_text_block;
+static struct ios_macho_text_block *ios_text_blocks = &ios_first_text_block;
+static pthread_mutex_t ios_text_write_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Cheap miss for guest PCs above or below all host images. Only widens. */
+static uintptr_t ios_macho_min = UINTPTR_MAX, ios_macho_max;
+
+static void ios_update_macho_text( uintptr_t lo, uintptr_t hi, int add )
+{
+    struct ios_macho_text_block *block;
+    struct ios_macho_text_range *slot = NULL;
+
+    pthread_mutex_lock( &ios_text_write_lock );
+    for (block = ios_text_blocks; block; block = block->next)
+        for (unsigned int i = 0; i < ARRAY_SIZE(block->ranges); i++)
+        {
+            struct ios_macho_text_range *r = &block->ranges[i];
+            if (r->lo == lo && r->hi == hi)
+            {
+                if (add) goto done;
+                slot = r;
+                goto publish;
+            }
+            if (!r->hi && !slot && add) slot = r;
+        }
+    if (!add) goto done;
+    if (!slot)
+    {
+        block = mmap( NULL, sizeof(*block), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (block == MAP_FAILED) goto done;
+        block->next = ios_text_blocks;
+        __atomic_store_n( &ios_text_blocks, block, __ATOMIC_RELEASE );
+        slot = &block->ranges[0];
+    }
+publish:
+    if (add && lo < ios_macho_min) __atomic_store_n( &ios_macho_min, lo, __ATOMIC_SEQ_CST );
+    if (add && hi > ios_macho_max) __atomic_store_n( &ios_macho_max, hi, __ATOMIC_SEQ_CST );
+    __atomic_add_fetch( &slot->seq, 1, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &slot->lo, add ? lo : 0, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &slot->hi, add ? hi : 0, __ATOMIC_SEQ_CST );
+    __atomic_add_fetch( &slot->seq, 1, __ATOMIC_SEQ_CST );
+done:
+    pthread_mutex_unlock( &ios_text_write_lock );
+}
+
+static int ios_pc_in_macho_text( uintptr_t pc )
+{
+    struct ios_macho_text_block *block;
+
+    if ((pc & 3) || pc < __atomic_load_n( &ios_macho_min, __ATOMIC_SEQ_CST ) ||
+        pc >= __atomic_load_n( &ios_macho_max, __ATOMIC_SEQ_CST )) return 0;
+    for (block = __atomic_load_n( &ios_text_blocks, __ATOMIC_ACQUIRE ); block; block = block->next)
+        for (unsigned int i = 0; i < ARRAY_SIZE(block->ranges); i++)
+        {
+            struct ios_macho_text_range *r = &block->ranges[i];
+            uint64_t seq = __atomic_load_n( &r->seq, __ATOMIC_SEQ_CST );
+            if (!(seq & 1) && pc >= __atomic_load_n( &r->lo, __ATOMIC_SEQ_CST ) &&
+                pc < __atomic_load_n( &r->hi, __ATOMIC_SEQ_CST ) &&
+                seq == __atomic_load_n( &r->seq, __ATOMIC_SEQ_CST )) return 1;
+        }
+    return 0;
+}
+
+static void ios_macho_image_text( const struct mach_header *header, intptr_t slide, int add )
+{
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    const struct load_command *cmd = (const struct load_command *)(mh + 1);
+
+    if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) return;
+    for (uint32_t i = 0; i < mh->ncmds; i++, cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize))
+    {
+        const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+        if (cmd->cmd != LC_SEGMENT_64 || !(seg->initprot & VM_PROT_EXECUTE)) continue;
+        if (strncmp( seg->segname, SEG_TEXT, sizeof(seg->segname) ) &&
+            strncmp( seg->segname, "__TEXT_EXEC", sizeof(seg->segname) )) continue;
+        uintptr_t lo = seg->vmaddr + (uintptr_t)slide;
+        if (seg->vmsize && seg->vmsize <= UINTPTR_MAX - lo)
+            ios_update_macho_text( lo, lo + seg->vmsize, add );
+    }
+}
+
+static void ios_macho_image_added( const struct mach_header *mh, intptr_t slide )
+{
+    ios_macho_image_text( mh, slide, 1 );
+}
+
+static void ios_macho_image_removed( const struct mach_header *mh, intptr_t slide )
+{
+    ios_macho_image_text( mh, slide, 0 );
+}
+
+static void ios_register_macho_text( void )
+{
+    _dyld_register_func_for_remove_image( ios_macho_image_removed );
+    _dyld_register_func_for_add_image( ios_macho_image_added ); /* also replays loaded images */
+}
+
 static void ios_setup_mach_exception_handler( thread_t pe_thread, uintptr_t teb,
                                                void *trampoline )
 {
@@ -9248,6 +9367,17 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
                      "was: KiUserEmulationDispatcher bounce = guest executes host code\n",
                      (void *)frame->pc, (unsigned long)(frame->pc - rx), (void *)frame->lr );
         }
+#ifdef WINE_IOS
+        else if (!status && (ml944_req_flags & CONTEXT_CONTROL) == CONTEXT_CONTROL &&
+                 frame->pc == ml944_req_pc && ios_pc_in_macho_text( frame->pc ))
+        {
+            static unsigned int logged;
+            if (__atomic_load_n( &logged, __ATOMIC_RELAXED ) < 16 &&
+                __atomic_fetch_add( &logged, 1, __ATOMIC_RELAXED ) < 16)
+                ERR( "[ec-bounce-macho] native resume kept for host Mach-O pc=%p lr=%p\n",
+                     (void *)frame->pc, (void *)frame->lr );
+        }
+#endif
         else
         {
             CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
@@ -17026,6 +17156,9 @@ void signal_init_process(void)
     signal_alloc_thread( NtCurrentTeb() );
 
 #ifdef WINE_IOS
+    static pthread_once_t macho_text_once = PTHREAD_ONCE_INIT;
+    pthread_once( &macho_text_once, ios_register_macho_text );
+
     /* Create TLS key for TEB storage (used by x18 binary patcher trampolines) */
     if (!ios_teb_tls_key_created)
     {

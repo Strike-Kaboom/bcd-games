@@ -42507,7 +42507,7 @@ static void ios_ec_hook_report( int idx, const unsigned char *pe, const unsigned
 NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr,
                                         ULONG new_prot, ULONG *old_prot )
 {
-    struct file_view *view;
+    struct file_view *view = NULL;
     sigset_t sigset;
     unsigned int status = STATUS_SUCCESS;
     char *base;
