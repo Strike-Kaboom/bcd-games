@@ -73,6 +73,10 @@ jobs:
       # madeira-m5 (2026-11-23): fast (~2 min) core engine & M5 regression host checks
       - name: Run M5 and core engine host checks
         run: |
+          python3 tests/host/check-steam-game-hold.py
+          python3 tests/host/check-ea-cef.py
+          python3 tests/host/check-sc-layout.py
+          python3 tests/host/check-soft-pool-decommit.py
           python3 tests/host/check-game-recommendations.py --require-swift
           python3 tests/host/check-d3d11-src.py
           python3 tests/host/check-d3d11-src-fixes.py

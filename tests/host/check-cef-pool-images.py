@@ -356,7 +356,7 @@ for key in ('MADEIRA_CEF_POOL_IMAGES', 'MADEIRA_CEF_FLAGS'):
     check(bool(m) and '"env.%s"' % key in gen and len(m.group(2)) > 80, 'the settings catalog documents env.%s (text, empty default, Memory & JIT pool)' % key)
     if m:
         want = ('"build/ntdll-unix/process_ios.c", "build/ntdll-unix/virtual_ios.c"' if key.endswith('IMAGES') else '"build/ntdll-unix/process_ios.c"')
-        check(m.group(3) == want, 'its sources are the files that read it', m.group(3))
+        check(m.group(3).replace(r'\\', '/') == want, 'its sources are the files that read it', m.group(3))
 
 # ---- the downloaded-list policy ------------------------------------------------------------------------------------------------
 policy = read('app/Madeira/GameRecommendationsList.swift')

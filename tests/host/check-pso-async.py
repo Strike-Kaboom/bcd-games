@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright 2026 thebcd69 (BCD)
 # BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
-"""pso-async: render pipelines built on two background threads (madeira-d3d12, opt-in, default off;
+"""pso-async: render pipelines built on one to four background threads (madeira-d3d12, opt-in, default off;
 upstream Madeira #516); no GPU, no Wine.
 
 A lazy pipeline Metal has not compiled yet takes 35-50 ms at its first draw, on the thread that submits
 the frame (Spider-Man Remastered's new districts: ~450 new pipelines per area; the upstream log: 252 builds,
 12.3 s of the submitting thread in two minutes). With `pso-async = 1` (bcd.cfg or the game's file; needs
-pso-lazy, which is on) the first draw hands the pipeline to two worker threads and the draw is skipped
+pso-lazy, which is on) the first draw prioritizes the pipeline on the worker pool and the draw is skipped
 until the pipeline exists; compute pipelines, tessellation pipelines and a full queue (2048) still build
 where they are used. Off (the default) nothing changes: the same calls in the same places.
 
@@ -61,14 +61,14 @@ check("the key is read once, default 0, and only with pso-lazy",
 check("mad_pso_realize builds into a local and publishes rps after a memory barrier",
       "if (built) { MemoryBarrier(); p->rps = built; }" in realize and "p->rps = p->has_vd" not in realize)
 check("mad_prebuild_lists hands only render pipelines to the queue, before they join the inline batch",
-      "if (!p->is_compute && mad_pso_async_on() && mad_pso_async_queue(p)) continue;" in prebuild
-      and prebuild.index("mad_pso_async_queue(p)") < prebuild.index("v[n++] = p"))
+      "if (!p->is_compute && mad_pso_async_on() && mad_pso_async_queue(p, 0)) continue;" in prebuild
+      and prebuild.index("mad_pso_async_queue(p, 0)") < prebuild.index("v[n++] = p"))
 check("exec_draw: tessellation pipelines and a refused queue build inline as before (else branch), a queued one is skipped until built",
       "} else mad_pso_realize(e->pso);" in gate and "!e->pso->tess && mad_pso_async_on()" in gate
-      and "if (!e->pso->rps) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }" in gate)
+      and "mad_pso_async_queue(e->pso, 1)" in gate and "if (!e->pso->rps) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }" in gate)
 check("the queue holds a reference that the worker drops after the build",
       "InterlockedIncrement(&p->refs);   /* the worker releases it once the pipeline is built */" in src
-      and "pso_Release((ID3D12PipelineState *)p);   /* the queue's reference */" in src)
+      and "pso_Release((ID3D12PipelineState *)it.p);   /* the queue's reference */" in src)
 check("the pipeline carries the queued flag", "volatile LONG async_q;" in src)
 check("this check runs in the workflow", "tests/host/check-pso-async.py" in wf)
 
@@ -88,12 +88,12 @@ else:
 #include <stdarg.h>
 #include <string>
 #include <vector>
-typedef int32_t LONG; typedef uint32_t ULONG; typedef uint32_t DWORD; typedef uint64_t obj_handle_t;
+typedef unsigned int UINT; typedef int32_t LONG; typedef uint32_t ULONG; typedef uint32_t DWORD; typedef uint64_t obj_handle_t;
 #define WINAPI
 #define STDMETHODCALLTYPE
 #define INFINITE 0xFFFFFFFFu
 struct ID3D12PipelineState;
-struct mad_pso { obj_handle_t rps; int lazy; int tess; volatile LONG async_q; LONG refs; int builds; int fail; };
+struct mad_pso { obj_handle_t rps; int lazy; int tess; volatile LONG async_q; LONG refs; int builds; int fail; UINT var_q[16][16]; unsigned nvar_q; LONG order; UINT built_stride; };
 /* --- Win32 fakes --- */
 typedef struct { pthread_mutex_t m; } SRWLOCK;
 #define SRWLOCK_INIT { PTHREAD_MUTEX_INITIALIZER }
@@ -104,14 +104,14 @@ typedef Sem *HANDLE;
 static HANDLE CreateSemaphoreA(void *, long, long, void *) { Sem *s = new Sem; pthread_mutex_init(&s->m, 0); pthread_cond_init(&s->c, 0); s->n = 0; return s; }
 static DWORD WaitForSingleObject(HANDLE h, DWORD) { pthread_mutex_lock(&h->m); while (h->n <= 0) pthread_cond_wait(&h->c, &h->m); h->n--; pthread_mutex_unlock(&h->m); return 0; }
 static int ReleaseSemaphore(HANDLE h, long n, long *) { pthread_mutex_lock(&h->m); h->n += n; pthread_cond_broadcast(&h->c); pthread_mutex_unlock(&h->m); return 1; }
-static int g_no_threads;
+static int g_no_threads, g_thread_count;
 struct ThreadArg { DWORD (*fn)(void *); void *arg; };
 static void *thread_tramp(void *a) { ThreadArg *t = (ThreadArg *)a; t->fn(t->arg); return 0; }
 static HANDLE CreateThread(void *, size_t, DWORD (*fn)(void *), void *arg, DWORD, DWORD *) {
   if (g_no_threads) return 0;
   pthread_t th; ThreadArg *t = new ThreadArg{fn, arg};
   if (pthread_create(&th, 0, thread_tramp, t)) return 0;
-  pthread_detach(th); return (HANDLE)1;
+  pthread_detach(th); g_thread_count++; return (HANDLE)1;
 }
 static int CloseHandle(HANDLE) { return 1; }
 static void Sleep(DWORD ms) { usleep(ms * 1000); }
@@ -127,11 +127,14 @@ static void d3d12_log(const char *fmt, ...) {
   pthread_mutex_lock(&g_log_mu); g_log += b; pthread_mutex_unlock(&g_log_mu);
 }
 /* --- the runtime's own pieces the queue calls --- */
-static int g_cfg_async, g_cfg_lazy = 1;
-static int mad_cfg_int_pe(const char *k, int d) { return !strcmp(k, "pso-async") ? g_cfg_async : d; }
+static int g_cfg_async, g_cfg_lazy = 1, g_workers;
+static void mad_name_thread(const wchar_t *) {}
+static int mad_cfg_int_pe(const char *k, int d) { if (!strcmp(k, "pso-async")) return g_cfg_async;
+  if (!strcmp(k, "pso-workers") && g_workers) return g_workers;
+  return d; }
 static int mad_pso_lazy_on(void) { return g_cfg_lazy; }
 static volatile int g_gate_closed;          /* the fake builder waits while closed */
-static volatile LONG g_realize_calls;
+static volatile LONG g_realize_calls, g_finish_order;
 static obj_handle_t mad_pso_realize(struct mad_pso *p) {
   if (p->rps || !p->lazy) return p->rps;
   InterlockedIncrement(&g_realize_calls);
@@ -139,12 +142,19 @@ static obj_handle_t mad_pso_realize(struct mad_pso *p) {
   usleep(200);
   if (p->fail) { p->lazy = 0; return 0; }
   __atomic_add_fetch(&p->builds, 1, __ATOMIC_SEQ_CST);
+  p->order = InterlockedIncrement(&g_finish_order);
   __sync_synchronize(); p->rps = 7;
   return p->rps;
 }
 static ULONG STDMETHODCALLTYPE pso_Release(ID3D12PipelineState *T);
 '''
     tail = r'''
+static obj_handle_t mad_pso_var_build(struct mad_pso *p, const UINT strides[16], int *uncached) {
+  *uncached = 0;
+  p->built_stride = strides[0];
+  p->order = InterlockedIncrement(&g_finish_order);
+  return 8;
+}
 static ULONG STDMETHODCALLTYPE pso_Release(ID3D12PipelineState *T) { return (ULONG)InterlockedDecrement(&((struct mad_pso *)T)->refs); }
 struct mad_exec { struct mad_pso *pso; int skipped; };
 #define MAD_SKIP(e_) ((e_)->skipped++)
@@ -157,7 +167,7 @@ static bool wait_for(bool (*f)(void *), void *a, int ms = 5000) { for (int i = 0
 static bool built(void *p) { return ((struct mad_pso *)p)->rps != 0; }
 static bool idle(void *) { return g_pa_built + g_pa_failed == g_pa_queued; }
 static struct mad_pso *mk() { struct mad_pso *p = new mad_pso(); p->lazy = 1; p->refs = 1; return p; }
-static void *producer(void *a) { auto *v = (std::vector<struct mad_pso *> *)a; for (auto *p : *v) { int r = mad_pso_async_queue(p); if (r != 1) fails++; } return 0; }
+static void *producer(void *a) { auto *v = (std::vector<struct mad_pso *> *)a; for (auto *p : *v) { int r = mad_pso_async_queue(p, 0); if (r != 1) fails++; } return 0; }
 int main(int argc, char **argv) {
   int ph = atoi(argv[1]);
   if (ph == 0) { g_cfg_async = 0; expect(mad_pso_async_on() == 0 && g_log.empty(), "key off (the default): off, no log line"); return fails; }
@@ -166,13 +176,14 @@ int main(int argc, char **argv) {
   if (ph == 2) {
     expect(mad_pso_async_on() == 1 && g_log.find("pso-async = 1") != std::string::npos, "key on with pso-lazy: on, logged once");
     struct mad_pso *p = mk();
-    expect(mad_pso_async_queue(p) == 1, "queue: accepted");
+    expect(mad_pso_async_queue(p, 0) == 1, "queue: accepted");
+    expect(g_thread_count == 2, "default pool starts two workers");
     expect(wait_for(built, p), "the pipeline is built in the background");
     expect(wait_for([](void *) { return g_pa_built == 1; }, 0) && p->builds == 1, "built exactly once");
     expect(wait_for([](void *a) { return ((struct mad_pso *)a)->refs == 1; }, p), "the queue's reference is given back (refs 1 again)");
-    expect(mad_pso_async_queue(p) == 1 && g_pa_queued == 1, "a built pipeline is not queued again");
+    expect(mad_pso_async_queue(p, 0) == 1 && g_pa_queued == 1, "a built pipeline is not queued again");
     struct mad_pso *q = mk(); q->async_q = 1; q->refs = 1;
-    expect(mad_pso_async_queue(q) == 1 && g_pa_queued == 1 && q->refs == 1, "a pipeline already marked queued is not queued twice (no extra reference)");
+    expect(mad_pso_async_queue(q, 0) == 1 && g_pa_queued == 1 && q->refs == 1, "a pipeline already marked queued is not queued twice (no extra reference)");
     /* four producers, twenty pipelines, each built once */
     std::vector<struct mad_pso *> all[4]; std::vector<struct mad_pso *> flat;
     for (int i = 0; i < 20; i++) { auto *x = mk(); all[i % 4].push_back(x); flat.push_back(x); }
@@ -208,14 +219,14 @@ int main(int argc, char **argv) {
     std::vector<struct mad_pso *> ps; int ok = 0, refused = 0; bool clean = true;
     for (int i = 0; i < MAD_PA_MAX + 12; i++) {
       auto *p = mk(); ps.push_back(p);
-      int r = mad_pso_async_queue(p);
-      if (r == 1) { ok++; clean &= p->async_q == 1 && p->refs == 2; } else { refused++; clean &= p->async_q == 0 && p->refs == 1; }
+      int r = mad_pso_async_queue(p, 0);
+      if (r == 1) { ok++; clean &= p->async_q != 0 && p->refs == 2; } else { refused++; clean &= p->async_q == 0 && p->refs == 1; }
     }
     expect(ok >= MAD_PA_MAX && ok <= MAD_PA_MAX + 2 && refused >= 10 && g_pa_inline == (LONG)refused, "the queue takes its 2048 (+ the two the builders hold) and refuses the rest, counted as built-inline");
     expect(clean, "a refused pipeline is unmarked with its reference count untouched; an accepted one is marked with one extra reference");
     g_gate_closed = 0;
     bool all = true;
-    for (auto *p : ps) if (p->async_q == 1) all &= wait_for(built, p, 20000);
+    for (auto *p : ps) if (p->async_q != 0) all &= wait_for(built, p, 20000);
     expect(all, "after the gate opens every accepted pipeline is built");
     expect(wait_for(idle, 0, 20000), "the queue drains");
     bool refs = true, once = true;
@@ -223,24 +234,24 @@ int main(int argc, char **argv) {
     expect(refs && once, "every reference is back and nothing was built twice");
     /* a refused pipeline can still be queued later */
     struct mad_pso *r = 0; for (auto *p : ps) if (p->async_q == 0) { r = p; break; }
-    expect(r && mad_pso_async_queue(r) == 1 && wait_for(built, r), "a pipeline refused earlier is accepted and built once there is room");
+    expect(r && mad_pso_async_queue(r, 0) == 1 && wait_for(built, r), "a pipeline refused earlier is accepted and built once there is room");
     return fails;
   }
   if (ph == 4) {
     struct mad_pso *p = mk(); p->fail = 1;
-    expect(mad_pso_async_queue(p) == 1, "queue: accepted");
+    expect(mad_pso_async_queue(p, 0) == 1, "queue: accepted");
     expect(wait_for([](void *) { return g_pa_failed == 1; }, 0), "a failed build is counted");
     expect(wait_for([](void *a) { return ((struct mad_pso *)a)->refs == 1; }, p), "a failed build gives its reference back");
     expect(p->rps == 0 && p->lazy == 0, "the pipeline stays unbuilt and no longer lazy (its draws are skipped as before)");
-    expect(mad_pso_async_queue(p) == 1 && g_pa_queued == 1, "it is not queued again");
+    expect(mad_pso_async_queue(p, 0) == 1 && g_pa_queued == 1, "it is not queued again");
     return fails;
   }
   if (ph == 5) {
     g_no_threads = 1;
     struct mad_pso *p = mk();
-    expect(mad_pso_async_queue(p) == 0 && p->async_q == 0 && p->refs == 1, "no thread could be created: the caller builds it, nothing marked, no reference taken");
+    expect(mad_pso_async_queue(p, 0) == 0 && p->async_q == 0 && p->refs == 1, "no thread could be created: the caller builds it, nothing marked, no reference taken");
     expect(g_log.find("no background thread could be created") != std::string::npos, "and it says so");
-    expect(mad_pso_async_queue(p) == 0, "the next call does not try again");
+    expect(mad_pso_async_queue(p, 0) == 0, "the next call does not try again");
     struct mad_exec e = {p, 0};
     expect(draw_gate(&e) == 1 && p->builds == 1, "draw gate: the draw builds the pipeline inline and goes on");
     return fails;
@@ -250,6 +261,34 @@ int main(int argc, char **argv) {
     g_cfg_async = 0;
     struct mad_pso *p = mk(); struct mad_exec e = {p, 0};
     expect(draw_gate(&e) == 1 && p->builds == 1 && e.skipped == 0 && g_pa_queued == 0, "key off: the first draw builds the pipeline inline and draws");
+    return fails;
+  }
+  if (ph == 7) {
+    g_workers = -10;
+    g_gate_closed = 1;
+    auto *running = mk();
+    expect(mad_pso_async_queue(running, 0) && wait_for([](void *) { return g_realize_calls == 1; }, 0),
+           "one worker is busy before the queue is filled");
+    expect(g_thread_count == 1, "below-range worker count clamps to one");
+    auto *oldest = mk(), *promoted = mk(), *last = mk(), *variant = mk(), *fresh = mk();
+    expect(mad_pso_async_queue(oldest, 0) && mad_pso_async_queue(promoted, 0) && mad_pso_async_queue(last, 0),
+           "three FIFO background items accepted");
+    struct mad_exec e = {promoted, 0}, f = {fresh, 0};
+    expect(!draw_gate(&e) && !draw_gate(&e) && promoted->refs == 2, "repeated skips promote the pending build once");
+    UINT strides[16] = {36};
+    expect(mad_pso_var_async_queue_locked(variant, strides) && mad_pso_var_async_queue_locked(variant, strides)
+           && variant->refs == 2, "a missing stride variant takes one draw-priority slot");
+    expect(!draw_gate(&f) && g_pa_queued == 6, "a first-draw miss joins the priority FIFO");
+    g_gate_closed = 0;
+    expect(wait_for(idle, 0), "all builds complete");
+    expect(running->order == 1 && promoted->order == 2 && variant->order == 3 && fresh->order == 4
+           && oldest->order == 5 && last->order == 6 && variant->built_stride == 36,
+           "draw-priority builds run first, in order, and other background builds keep FIFO order");
+    return fails;
+  }
+  if (ph == 8 || ph == 9) {
+    g_workers = ph == 8 ? 100 : 3;
+    expect(mad_pa_start() && g_thread_count == (ph == 8 ? 4 : 3), "pool honors the configured count and upper clamp");
     return fails;
   }
   return 2;
@@ -268,7 +307,8 @@ int main(int argc, char **argv) {
             print(b.stderr[-3000:])
         else:
             for ph, what in ((0, "key off"), (1, "pso-lazy off"), (2, "key on: queue, producers, draw gate"), (3, "queue full"),
-                             (4, "failed build"), (5, "no thread"), (6, "key off: the draw gate")):
+                             (4, "failed build"), (5, "no thread"), (6, "key off: the draw gate"),
+                             (7, "draw priority and lower clamp"), (8, "upper clamp"), (9, "configured pool")):
                 r = subprocess.run([str(t / "h"), str(ph)], capture_output=True, text=True, timeout=180)
                 print(r.stdout.rstrip())
                 if r.returncode:

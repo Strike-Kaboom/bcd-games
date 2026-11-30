@@ -8982,6 +8982,8 @@ struct file_view
 };
 #define IOS_VIEW_QUARANTINED 0x4   /* a dead thread's stack held by the stack quarantine */
 #define IOS_VIEW_WOW_CPU     0x8   /* madeira-bcd [wow-cpu-pool]: the WoW64 CPU module (xtajit.dll) */
+#define IOS_VIEW_STEAM_B1 0x200 /* the live Steam browser's regular-layout BackupRefPtr view */
+#define IOS_VIEW_CPPGC    0x400 /* its lower 4 GiB cage has been granted */
 #define IOS_VIEW_ZERO_FILE 0x40 /* eligible private zero backing; partial tail may remain anonymous */
 
 /* per-page protection flags */
@@ -16055,6 +16057,34 @@ static void remove_reserved_area( void *addr, size_t size )
 }
 
 
+#define IOS_CEF_CAGE_BASE  0x7500000000ULL
+#define IOS_CEF_HOLD_BASE  0x7600000000ULL
+#define IOS_CEF_HOLD_END   0x7800000000ULL
+/* Once detached from B1, the native mapping remains reserved for this Wine session.
+ * -1 quarantines the window after a backing failure. Readers outside virtual_mutex
+ * also need to know that the browser can no longer commit or release this range. */
+static int ios_cef_hold_state;
+static int ios_cef_hold_overlaps( uintptr_t base, size_t size )
+{
+    return __atomic_load_n( &ios_cef_hold_state, __ATOMIC_ACQUIRE ) &&
+           base < IOS_CEF_HOLD_END && (base >= IOS_CEF_HOLD_BASE || size > IOS_CEF_HOLD_BASE - base);
+}
+
+/* Wine frees a whole view, trims one, or rolls back a failed create under
+ * virtual_mutex. Replace its pages in place without exposing free native VA. */
+static int ios_cef_rehold( void *start, size_t size )
+{
+    uintptr_t base = (uintptr_t)start;
+    if (!ios_cef_hold_overlaps( base, size ) || base < IOS_CEF_HOLD_BASE || size > IOS_CEF_HOLD_END - base)
+        return 0;
+    if (anon_mmap_fixed( start, size, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
+    {
+        __atomic_store_n( &ios_cef_hold_state, -1, __ATOMIC_RELEASE );
+        dprintf( 2, "[cef-game] could not restore the native hold at %p; further grants disabled\n", start );
+    }
+    return 1;
+}
+
 /***********************************************************************
  *           unmap_area
  *
@@ -16072,6 +16102,7 @@ static void unmap_area( void *start, size_t size )
 
     ios_jit_range_tripwire( "unmap_area", start, size, -1, __builtin_return_address(0) );
 
+    if (ios_cef_rehold( start, size )) return;
     if (!(size = unmap_area_above_user_limit( start, size ))) return;
 
     end = (char *)start + size;
@@ -19604,8 +19635,10 @@ static int ios_sc2_none_only( mach_vm_address_t lo, mach_vm_address_t hi )
         vm_region_basic_info_data_64_t inf = { 0 };
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t obj = MACH_PORT_NULL;
-        if (mach_vm_region( mach_task_self(), &r, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&inf,
-                            &cnt, &obj ) != KERN_SUCCESS || r >= hi)
+        kern_return_t kr = mach_vm_region( mach_task_self(), &r, &rs, VM_REGION_BASIC_INFO_64,
+                                           (vm_region_info_t)&inf, &cnt, &obj );
+        if (obj != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), obj );
+        if (kr != KERN_SUCCESS || r >= hi)
             return seen ? -1 : 0;
         if (r > cur || inf.protection != VM_PROT_NONE) return -1;
         seen = 1;
@@ -35173,6 +35206,137 @@ static void ios_fex_arena_fill_line( const char *why )
 }
 #endif /* WINE_IOS */
 
+/* BCD 739: Steam for Windows starts as the library entry, so BCD_GAME_FOLDER can
+ * name the client. Match the actual game image in its Steam library on every thread. */
+static int ios_cef_game_image(void)
+{
+    static const char folder[] = "\\steamapps\\common\\elden ring\\game";
+    PEB *peb = ios_jit_current_peb();
+    RTL_USER_PROCESS_PARAMETERS *pp = peb ? peb->ProcessParameters : NULL;
+    const WCHAR *path;
+    size_t n, i;
+    if (!pp || !(path = pp->ImagePathName.Buffer)) return 0;
+    n = pp->ImagePathName.Length / sizeof(*path);
+    for (i = 0; i + sizeof(folder) < n; i++)
+        if ((path[i] == '\\' || path[i] == '/') &&
+            ios_pool_path_in_folder( path + i, n - i, folder, sizeof(folder) - 1 ))
+        {
+            /* The process image must be a direct child of the game's binary folder. */
+            for (i += sizeof(folder); i < n; i++) if (path[i] == '\\' || path[i] == '/') return 0;
+            return 1;
+        }
+    return 0;
+}
+
+/* The browser owns the entire ordinary B1 until a game allocation actually needs
+ * the space. Both Wine page state and Mach backing must agree the upper half is
+ * untouched. Detach only the Wine metadata: the PROT_NONE mapping never opens. */
+static int ios_cef_start_game_hold(void)
+{
+    void *lo = (void *)(uintptr_t)IOS_CEF_HOLD_BASE;
+    size_t size = IOS_CEF_HOLD_END - IOS_CEF_HOLD_BASE;
+    struct file_view *v = find_view( lo, size );
+    struct reserved_area *area;
+    BYTE prot;
+    unsigned i;
+    if (!v || !(v->ios_flags & IOS_VIEW_STEAM_B1) || !is_view_valloc( v ) ||
+        (v->protect & (VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER)) ||
+        (uintptr_t)v->base != IOS_SC2_J2_BASE - 0x10000 ||
+        (uintptr_t)v->base + v->size != IOS_CEF_HOLD_END) return 0;
+    LIST_FOR_EACH_ENTRY( area, &reserved_areas, struct reserved_area, entry )
+        if ((uintptr_t)area->base < IOS_CEF_HOLD_END && (uintptr_t)area->base + area->size > IOS_CEF_HOLD_BASE)
+            return 0;
+    for (i = 0; i < ios_soft_n; i++)
+        if (ios_soft[i].base < IOS_CEF_HOLD_END && ios_soft[i].base + ios_soft[i].size > IOS_CEF_HOLD_BASE)
+            return 0;
+    if (ios_swap_overlaps( lo, size ) ||
+        get_vprot_range_size( lo, size, VPROT_COMMITTED, &prot ) != size || (prot & VPROT_COMMITTED) ||
+        ios_sc2_none_only( IOS_CEF_HOLD_BASE, IOS_CEF_HOLD_END ) != 1) return 0;
+    if (remove_pages_from_view( v, lo, size )) return 0;
+    set_page_vprot( lo, size, 0 );
+    __atomic_store_n( &ios_cef_hold_state, 1, __ATOMIC_RELEASE );
+    dprintf( 2, "[cef-game] 8192 MiB held for the game; Steam retains its lower B1 and cppgc cage\n" );
+    return 1;
+}
+
+/* Called under virtual_mutex after map_view exhausted native placement. This
+ * covers the unhinted jumbo path, its hinted retry and ordinary anonymous Wine
+ * allocations without giving raw host mmap callers an untracked slice. */
+static NTSTATUS ios_cef_game_view( struct file_view **out, void *hint, size_t size, size_t mask, unsigned vprot )
+{
+    size_t span = ROUND_SIZE( 0, size, host_page_mask );
+    uintptr_t top = IOS_CEF_HOLD_END, base;
+    struct file_view *busy;
+    int state;
+    if (!span || span > IOS_CEF_HOLD_END - IOS_CEF_HOLD_BASE ||
+        (hint && ((uintptr_t)hint < IOS_CEF_HOLD_BASE || (uintptr_t)hint > top - span || ((uintptr_t)hint & mask))) ||
+        !ios_cef_game_image()) return STATUS_NO_MEMORY;
+    state = __atomic_load_n( &ios_cef_hold_state, __ATOMIC_ACQUIRE );
+    if (state < 0 || (!state && !ios_cef_start_game_hold())) return STATUS_NO_MEMORY;
+    while (top >= IOS_CEF_HOLD_BASE + span)
+    {
+        base = hint ? (uintptr_t)hint : (top - span) & ~mask;
+        if (base < IOS_CEF_HOLD_BASE) break;
+        busy = find_view_range( (void *)base, span );
+        if (!busy)
+        {
+            NTSTATUS st;
+            if (ios_sc2_none_only( base, base + span ) != 1) break;
+            if (anon_mmap_fixed( (void *)base, span, get_unix_prot( vprot ) & ~PROT_EXEC, 0 ) == MAP_FAILED) break;
+            st = create_view( out, (void *)base, size, vprot );
+            if (st) unmap_area( (void *)base, span );
+            else dprintf( 2, "[cef-game] granted %zu MiB at %p\n", size >> 20, (void *)base );
+            return st;
+        }
+        if (hint) break;
+        top = (uintptr_t)busy->base;
+    }
+    return STATUS_NO_MEMORY;
+}
+
+static void ios_cef_tag_b1( void *base, size_t size )
+{
+    sigset_t sigset;
+    struct file_view *v;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    v = find_view( base, size );
+    if (v && v->base == base && v->size == size && v->ios_owner == ios_jit_current_peb() && is_view_valloc( v ))
+        v->ios_flags |= IOS_VIEW_STEAM_B1;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+/* The cppgc pages commit normally inside the browser's real B1. Keep the claim
+ * on that view so a duplicate request or a different process cannot claim it. */
+static int ios_cef_place_cage( void **base )
+{
+    void *slot = (void *)(uintptr_t)IOS_CEF_CAGE_BASE;
+    size_t size = IOS_CEF_HOLD_BASE - IOS_CEF_CAGE_BASE;
+    sigset_t sigset;
+    struct file_view *v;
+    BYTE prot;
+    int placed = 0;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    v = find_view( slot, size );
+    if (v && (v->ios_flags & (IOS_VIEW_STEAM_B1 | IOS_VIEW_CPPGC)) == IOS_VIEW_STEAM_B1 &&
+        v->ios_owner == ios_jit_current_peb() && !ios_soft_slot_taken( IOS_CEF_CAGE_BASE ) &&
+        get_vprot_range_size( slot, size, VPROT_COMMITTED, &prot ) == size && !(prot & VPROT_COMMITTED))
+    {
+        v->ios_flags |= IOS_VIEW_CPPGC;
+        *base = slot;
+        placed = 1;
+        dprintf( 2, "[cef-cage] 4096 MiB inside the browser's B1 at %p\n", slot );
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return placed;
+}
+
+/* A legacy soft cage must not claim either half of the Steam B1 view. */
+static int ios_cef_b1_slot_reserved( uintptr_t slot )
+{
+    struct file_view *v = find_view( (void *)slot, 0 );  /* caller holds virtual_mutex */
+    return (v && (v->ios_flags & IOS_VIEW_STEAM_B1)) || ios_cef_hold_overlaps( slot, 0x100000000ULL );
+}
+
 static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
                                          ULONG_PTR limit_low, ULONG_PTR limit_high,
                                          ULONG_PTR align, ULONG attributes )
@@ -35256,6 +35420,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     /* Reserve the memory */
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+#ifdef WINE_IOS
+    if (base && ios_cef_hold_overlaps( (uintptr_t)base, size ) && !ios_cef_game_image())
+    {
+        status = STATUS_CONFLICTING_ADDRESSES;
+        goto allocation_done;
+    }
+#endif
     ios_alloc_ec_code = (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) != 0;   /* see ios_guest_anon_rwx_is_host_data */
 
     if ((type & MEM_RESERVE) || !base)
@@ -35271,6 +35442,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
                                     align ? align - 1 : granularity_mask );
+            if ((status == STATUS_NO_MEMORY || status == STATUS_CONFLICTING_ADDRESSES) &&
+                !limit_low && !limit_high && !attributes && !(type & ~(MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN)) &&
+                (type & MEM_RESERVE || !base) && !(vprot & (VPROT_WRITECOPY | VPROT_WRITEWATCH)))
+            {
+                NTSTATUS game_status = ios_cef_game_view( &view, base, size, align ? align - 1 : granularity_mask, vprot );
+                if (!game_status) status = STATUS_SUCCESS;
+            }
 
             if (status == STATUS_SUCCESS)
             {
@@ -36955,7 +37133,9 @@ static int ios_ea_route( void *hint, SIZE_T size, ULONG type, ULONG protect, voi
     pthread_mutex_lock( &ios_ea_route_lock );
     if (ios_ea_grant_dead_n) ios_ea_reap_dead();
     mine = ios_ea_mine( peb );
-    k = ios_ea_classify( size, (uint64_t)(ULONG_PTR)hint, ios_sc2_held, mine );
+    int steam = keyed && ios_ea_current_image_is( "steamwebhelper.exe" );
+    int split = steam && __atomic_load_n( &ios_cef_hold_state, __ATOMIC_ACQUIRE );
+    k = ios_ea_classify( size, (uint64_t)(ULONG_PTR)hint, ios_sc2_held | (split ? 1u << IOS_SC2_J2L : 0), mine );
     if (k == IOS_EA_NONE)
     {
         pthread_mutex_unlock( &ios_ea_route_lock );
@@ -36965,15 +37145,20 @@ static int ios_ea_route( void *hint, SIZE_T size, ULONG type, ULONG protect, voi
     {
         static unsigned refused;
         if (refused++ < 8)
-            dprintf( 2, "%s %s's reserve 0x%lx (hint %p, slots held 0x%x, pieces it has 0x%x) refused: "
+            dprintf( 2, "%s %s's reserve 0x%llx (hint 0x%llx, slots held 0x%x, pieces it has 0x%x) refused: "
                         "all four PartitionAlloc pools are given, or the slot of this one is taken by another process\n",
-                     ios_ea_tag( keyed ), ios_ea_who( keyed, name ), (unsigned long)size, hint, ios_sc2_held, mine );
+                     ios_ea_tag( keyed ), ios_ea_who( keyed, name ), (unsigned long long)size, (unsigned long long)(uintptr_t)hint, ios_sc2_held, mine );
         *st = STATUS_NO_MEMORY;
         ios_ea_refused_now = 1;
         pthread_mutex_unlock( &ios_ea_route_lock );
         return 1;
     }
     ios_ea_piece( k, &view, &real, &slots );
+    if (split && k == IOS_EA_B1)
+    {
+        real = IOS_CEF_HOLD_BASE - view;
+        slots &= ~(1u << IOS_SC2_J2L);
+    }
     {
         int sl;
         for (sl = 0; sl < 32; sl++) if (slots & (1u << sl)) ios_sc2_unhold( sl );
@@ -36991,6 +37176,8 @@ static int ios_ea_route( void *hint, SIZE_T size, ULONG type, ULONG protect, voi
         pthread_mutex_unlock( &ios_ea_route_lock );
         return 1;
     }
+    if (steam && k == IOS_EA_B1 && (view + real == IOS_CEF_HOLD_END || split))
+        ios_cef_tag_b1( p, real );
     pthread_mutex_lock( &ios_ea_lock );
     if (ios_ea_grant_n < IOS_EA_GRANT_MAX)
     {
@@ -37004,8 +37191,8 @@ static int ios_ea_route( void *hint, SIZE_T size, ULONG type, ULONG protect, voi
     pthread_mutex_unlock( &ios_ea_lock );
     *pick = (void *)(ULONG_PTR)view;
     *sz = size;
-    dprintf( 2, "%s %s for %s: 0x%llx (0x%lx asked), [0x%llx,0x%llx) reserved\n", ios_ea_tag( keyed ), ios_ea_piece_what( k ),
-             ios_ea_who( keyed, name ), (unsigned long long)view, (unsigned long)size, (unsigned long long)view, (unsigned long long)(view + real) );
+    dprintf( 2, "%s %s for %s: 0x%llx (0x%llx asked), [0x%llx,0x%llx) reserved\n", ios_ea_tag( keyed ), ios_ea_piece_what( k ),
+             ios_ea_who( keyed, name ), (unsigned long long)view, (unsigned long long)size, (unsigned long long)view, (unsigned long long)(view + real) );
     pthread_mutex_unlock( &ios_ea_route_lock );
     return 1;
 }
@@ -37056,6 +37243,8 @@ static NTSTATUS ios_cage_grant( ULONG type, ULONG protect, SIZE_T asked, void **
     if (!st && (uintptr_t)*pick == IOS_CAGE_BASE)
     {
         *sz = asked;   /* report the full 8GB; the real view is 64K short */
+        sigset_t sigset;
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         if (ios_soft_n < IOS_SOFT_MAX)
         {
             ios_soft[ios_soft_n].base = IOS_CAGE_BASE + IOS_CAGE_REAL_SIZE;
@@ -37063,6 +37252,7 @@ static NTSTATUS ios_cage_grant( ULONG type, ULONG protect, SIZE_T asked, void **
             ios_soft[ios_soft_n].cage = 1;
             ios_soft_n++;
         }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     }
     else if (!st) *sz = csz;   /* landed elsewhere: honest grant, no size lie */
     dprintf(2, "[cage] grant %p real=0x%llx reported=0x%lx st=0x%x rev=%s\n",
@@ -38508,6 +38698,15 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
         void  *jumbo_hint = *ret;
         size_t jumbo_size = *size_ptr;
         int    is_jumbo   = (jumbo_size >= 0x40000000 && (type & MEM_RESERVE));
+        int cef_cage = jumbo_size == 0x100000000ULL && !zero_bits &&
+            (type & ~MEM_TOP_DOWN) == MEM_RESERVE && protect == PAGE_NOACCESS &&
+            ios_sc_layout_mode == 2 && !ios_sc2_rdr2 && ios_cef_list() &&
+            ios_cef_current_kind( ios_cef_list() ) == IOS_CEF_BROWSER;
+        if (cef_cage && ios_cef_place_cage( ret ))
+        {
+            st = STATUS_SUCCESS;
+            goto jumbo_account;
+        }
         /* ml125 [bigres]: settle the furniture attribution WITHOUT an FEX build.
          * The [window] probe found ~30 runs of ~511MB and I inferred FEXCore's
          * per-thread LookupCache (TotalCacheSize = VirtualMemSize/4096*8 +
@@ -39307,9 +39506,11 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                 {
                     static const uint64_t cage4_slots[] = { 0x7600000000ULL, 0x7500000000ULL };
                     unsigned ci;
+                    sigset_t sigset;
+                    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
                     for (ci = 0; ci < 2 && st2; ci++)
                     {
-                        if (ios_soft_slot_taken( cage4_slots[ci] )) continue;
+                        if (ios_cef_b1_slot_reserved( cage4_slots[ci] ) || ios_soft_slot_taken( cage4_slots[ci] )) continue;
                         if (ios_soft_n >= IOS_SOFT_MAX) break;
                         ios_soft[ios_soft_n].base = cage4_slots[ci];
                         ios_soft[ios_soft_n].size = 0x100000000ULL;
@@ -39321,6 +39522,7 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                         dprintf(2, "[cage] soft-grant %p size=0x%lx (4GB cage in PA guard dead zone) rev=ml434\n",
                                 pick, (unsigned long)sz);
                     }
+                    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
                 }
                 /* round 631 (R1 S2): the helper's 1 GB on a 4 GB boundary, where the walks above found no aligned slot
                  * and the fall-back below would hand out an unaligned one (env.MADEIRA_SC_ALIGN1G, default off). */
@@ -39382,6 +39584,8 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                      * A guard-style request wants base = slot - 64KB; that guard
                      * page is a deliberate forbidden zone PA never commits, so it
                      * costs nothing that it may be unmappable. */
+                    sigset_t sigset;
+                    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
                     uint64_t slot;
                     for (slot = 0x7000000000ULL; slot < 0x8000000000ULL; slot += align_unit)
                     {
@@ -39390,6 +39594,8 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                         NTSTATUS pst;
 
                         if (ios_soft_slot_taken( slot )) continue;
+                        if (ios_cef_hold_overlaps( slot, align_unit )) continue;
+                        if (ios_soft_n >= IOS_SOFT_MAX) break;
                         /* ml170: reserved for steered 512MB reserves (see
                          * ios_steer_slot) -- granting it as a pool is what caused
                          * the 43 collisions and cost us the 4th pool. */
@@ -39432,10 +39638,12 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                                 (unsigned long long)slot, *ret, (unsigned long)*size_ptr);
                         break;
                     }
+                    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
                 }
             }
         }
 
+jumbo_account:
         if (st && (type & MEM_COMMIT) && jumbo_hint) ios_oversize_commit_failed( jumbo_hint, jumbo_size, st );   /* upstream ml1298 */
 
         if (is_jumbo) ios_jumbo_census( jumbo_hint, jumbo_size, st ? NULL : *ret, (unsigned)st );
@@ -41867,6 +42075,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     base = ROUND_ADDR( addr, page_mask );
 
 #ifdef WINE_IOS
+    if (ios_cef_hold_overlaps( (uintptr_t)base, size ) && !ios_cef_game_image()) return STATUS_MEMORY_NOT_ALLOCATED;
     if (!ios_fd_bypass)
     {
         ios_fd_drain( 0 );   /* madeira-bcd: releases whose delay has run out */
@@ -41910,6 +42119,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     {
         unsigned si;
         uint64_t b64 = (uint64_t)(uintptr_t)base;
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
         for (si = 0; si < ios_soft_n; si++)
         {
             if (ios_soft[si].base == b64 && !ios_soft[si].committed && !ios_soft[si].cage)
@@ -41919,9 +42129,11 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
                 ios_soft_n--;
                 *addr_ptr = base;
                 *size_ptr = ssz;
+                server_leave_uninterrupted_section( &virtual_mutex, &sigset );
                 return STATUS_SUCCESS;
             }
         }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     }
     if (type & MEM_RELEASE) ios_bigres_release( base );
     /* ml435 (#73): band span lifecycle census — resolve MEM_RELEASE size=0 from the view. */
@@ -42047,8 +42259,22 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
 #endif
         status = STATUS_INVALID_PARAMETER;
     }
+    else if (ios_cef_hold_overlaps( (uintptr_t)base, size ) && !ios_cef_game_image()) status = STATUS_MEMORY_NOT_ALLOCATED;
     else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
+    else if (type == MEM_RELEASE && (view->ios_flags & IOS_VIEW_CPPGC) &&
+             (uintptr_t)base >= IOS_CEF_CAGE_BASE && (uintptr_t)base < IOS_CEF_HOLD_BASE)
+    {
+        if (view->ios_owner != ios_jit_current_peb()) status = STATUS_MEMORY_NOT_ALLOCATED;
+        else if ((uintptr_t)addr != IOS_CEF_CAGE_BASE || (size && size != IOS_CEF_HOLD_BASE - IOS_CEF_CAGE_BASE) ||
+                 find_view( base, IOS_CEF_HOLD_BASE - IOS_CEF_CAGE_BASE ) != view) status = STATUS_UNABLE_TO_FREE_VM;
+        else
+        {
+            size = IOS_CEF_HOLD_BASE - IOS_CEF_CAGE_BASE;
+            status = decommit_pages( view, base, size );
+            if (!status) view->ios_flags &= ~IOS_VIEW_CPPGC;
+        }
+    }
     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
              status = STATUS_UNABLE_TO_FREE_VM;
@@ -42402,13 +42628,15 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     base = ROUND_ADDR( addr, page_mask );
 
 #ifdef WINE_IOS
+    if (ios_cef_hold_overlaps( (uintptr_t)base, size ) && !ios_cef_game_image()) return STATUS_CONFLICTING_ADDRESSES;
     /* ml1244: the loader's IAT restore call; the thunks are still writable here */
     ios_x64_iat_bind_live_data( base, size );
 #endif
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if ((view = find_view( base, size )))
+    if (ios_cef_hold_overlaps( (uintptr_t)base, size ) && !ios_cef_game_image()) status = STATUS_CONFLICTING_ADDRESSES;
+    else if ((view = find_view( base, size )))
     {
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))

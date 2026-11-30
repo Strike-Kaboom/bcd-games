@@ -232,6 +232,15 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size, ULONG type, U
     *ret = (void *)(uintptr_t)b;
     return 0;
 }
+/* This single-threaded model checks balanced sections around the shared soft table. */
+#define sigset_t sc_model_sigset
+typedef int sc_model_sigset;
+static int virtual_mutex;
+#define server_enter_uninterrupted_section(m, s) do { if ((*(m))++) abort(); } while (0)
+#define server_leave_uninterrupted_section(m, s) do { if (--(*(m))) abort(); } while (0)
+#ifdef _WIN32
+#define dprintf(fd, ...) fprintf(stderr, __VA_ARGS__)
+#endif
 ''' + cage + r'''
 /* NtAllocateVirtualMemoryEx's layout 2 block for SocialClubHelper.exe (asserted textually above) */
 static int ex_helper, ex_calls;

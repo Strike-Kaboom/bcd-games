@@ -596,13 +596,18 @@ OVERLAY = {
     # build 632 (upstream Madeira #516, ajan66): madeira_d3d12.c mad_pso_async_on
     "pso-async": {"category": "Direct3D 12", "title": "Experiment: build new pipelines on background threads",
                 "kind": "bool", "default": "0",
-                "note": "Default off. 1: a render pipeline the game has just created is compiled by Metal on two background threads "
+                "note": "Default off. 1: a render pipeline the game has just created is compiled by Metal on background threads (see pso-workers) "
                         "instead of the thread that submits the frame, and its draws are skipped until it is ready: an object or an "
                         "effect can show up a few frames late, but the frame no longer waits 35-50 ms per new pipeline (a new district "
                         "or a cutscene brings in dozens at once). Needs pso-lazy (on by default); compute and tessellation pipelines "
                         "and a full queue (2048) are still built where they are used. Opt-in: a draw that is skipped while its "
                         "pipeline is built can leave a frame without that object. Read once per game start; "
                         "\"[madeira-d3d12] pso-async:\" lines count the builds and the skipped draws. Not tried on a device yet.",
+                "sources": ["madeira-d3d12/src/pe/madeira_d3d12.c"]},
+    "pso-workers": {"category": "Direct3D 12", "title": "Background pipeline build threads",
+                "kind": "int", "default": "2",
+                "note": "With pso-async enabled, 1 to 4 threads build render pipelines and vertex-stride variants. "
+                        "The default is 2. Work needed by a draw runs before queued background builds. Read when the pool starts.",
                 "sources": ["madeira-d3d12/src/pe/madeira_d3d12.c"]},
     # build 632 (upstream Madeira #516 with dxmt d8894f4, a828d75, 19ea691; ajan66): madeira_d3d12.c mad_pso_archive_init, winemetal_unix.c
     "pso-archive": {"category": "Direct3D 12", "title": "Experiment: keep compiled pipelines in archives of BCD's own",

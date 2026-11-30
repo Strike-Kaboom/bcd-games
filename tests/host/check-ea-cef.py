@@ -219,9 +219,12 @@ def bare(text):
 
 
 ea_lines = 'if (ea && ios_ea_slot_busy( slot, off )) continue;'
-check(bare(new_loop.replace(ea_lines, '')) == bare(OLD_LOOP),
-      'the production soft loop is the original loop plus the one EA line (comments and the log call aside)',
-      bare(new_loop.replace(ea_lines, ''))[:300])
+steam_line = 'if (ios_cef_hold_overlaps( slot, align_unit )) continue;'
+capacity_check = 'if (ios_soft_n >= IOS_SOFT_MAX) break;'
+unchanged = new_loop.replace(ea_lines, '').replace(steam_line, '').replace(capacity_check, '')
+check(steam_line in new_loop and bare(unchanged) == bare(OLD_LOOP),
+      'the soft loop excludes EA slots and the live Steam game hold before using its original placement rules',
+      bare(unchanged)[:300])
 
 proc_enum = proc[proc.index('enum { EA_NOT_CEF = 0'):]
 proc_enum = proc_enum[:proc_enum.index(';') + 1] + '\n'
@@ -380,7 +383,10 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size, ULONG type, U
     rg_add( b, *size, 0 );
     return 0;
 }
-''' + soft + hold_fns + '\n' + ea_block + r'''
+''' + defines('IOS_CEF_HOLD_') + r'''
+static int ios_cef_hold_state;
+static void ios_cef_tag_b1( void *base, size_t size ) {}
+''' + function(native, 'static int ios_cef_hold_overlaps(') + soft + hold_fns + '\n' + ea_block + r'''
 
 /* --- layout 2's band as it is when the EA app asks (ios_sc2_boot_holds, StikJITHelper, virtual_init) --- */
 static void boot( int split_app_hold )
@@ -825,6 +831,25 @@ static void keyed_route_cases( void )
 }
 
 /* the lines the log gets: the EA app's are what build 599 printed (the owner's EA 610 log, lines 4496..4644), a listed program's say who it is */
+static void steam_restart_case( void )
+{
+    const uint64_t b1 = 0x73ffff0000ull;
+    PEB *first = make_peb( 4, "steamwebhelper.exe" ), *next = make_peb( 5, "steamwebhelper.exe" );
+    int i;
+    boot( 0 );
+    EXPECT_ROUTE( first, xp_asks[0].size, xp_asks[0].hint, IOS_SC2_E_BASE, 4 * GB );
+    EXPECT_ROUTE( first, xp_asks[1].size, xp_asks[1].hint, b1, IOS_CEF_HOLD_END - b1 );
+    /* Model the later split while the browser stays alive and the game uses the top GiB. */
+    for (i = 0; i < nrg; i++) if (rg[i].base == b1) rg[i].size = IOS_CEF_HOLD_BASE - b1;
+    rg_add( IOS_CEF_HOLD_BASE, IOS_CEF_HOLD_END - IOS_CEF_HOLD_BASE - GB, 1 );
+    rg_add( IOS_CEF_HOLD_END - GB, GB, 0 );
+    ios_cef_hold_state = 1;
+    ios_ea_grants_owner_died( first );
+    EXPECT_ROUTE( next, xp_asks[0].size, xp_asks[0].hint, IOS_SC2_E_BASE, 4 * GB );
+    EXPECT_ROUTE( next, xp_asks[1].size, xp_asks[1].hint, b1, IOS_CEF_HOLD_BASE - b1 );
+    if (!view_is( IOS_CEF_HOLD_END - GB, GB )) FAIL("browser restart disturbed a game allocation\n");
+}
+
 static void log_cases( const char *mode )
 {
     const char *path = !strcmp( mode, "log-ea" ) ? "C:\\Program Files\\Electronic Arts\\EA Desktop\\13.813.1.6327\\EA Desktop\\EADesktop.exe" : XP_EXE;
@@ -851,6 +876,7 @@ int main( int argc, char **argv )
     else if (!strcmp( mode, "process" )) process_cases();
     else if (!strcmp( mode, "keyed" ) || !strcmp( mode, "keyed-both" ) || !strcmp( mode, "keyed-bad" )) keyed_app_cases( mode );
     else if (!strcmp( mode, "keyed-route" )) keyed_route_cases();
+    else if (!strcmp( mode, "steam-restart" )) steam_restart_case();
     else if (!strcmp( mode, "log-ea" ) || !strcmp( mode, "log-keyed" )) log_cases( mode );
     else FAIL("mode?\n");
     return 0;
@@ -895,7 +921,8 @@ with tempfile.TemporaryDirectory() as t:
                        ('keyed-bad', {'MADEIRA_CEF_POOL_IMAGES': '..\\x-plane.exe'}),
                        ('keyed-bad', {'MADEIRA_CEF_POOL_IMAGES': ''}),
                        ('keyed-bad', {'MADEIRA_EA_CEF': '0', 'MADEIRA_CEF_POOL_IMAGES': 'x-plane.exe;cefclient.exe'}),
-                       ('keyed-route', {'MADEIRA_CEF_POOL_IMAGES': listed}))
+                       ('keyed-route', {'MADEIRA_CEF_POOL_IMAGES': listed}),
+                       ('steam-restart', {'MADEIRA_CEF_POOL_IMAGES': 'steamwebhelper.exe'}))
         for mode, extra in keyed_cases:
             env = dict(base_env)
             env.update(extra)
