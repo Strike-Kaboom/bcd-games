@@ -370,6 +370,23 @@ void user_unlock(void)
     pthread_mutex_unlock( &user_mutex );
 }
 
+/* BCD 743: every Wine pseudo-process of the session shares this mutex. A thread that
+ * ends inside a USER call (a server request answered with EOF because the server killed
+ * its process: Steam's browser after its out-of-memory exit) took the lock along, as
+ * pthread_exit releases nothing, and every other process's window call then waited in
+ * user_lock forever (Elden Ring's get_window_rects, 2026-12-01). ntdll's
+ * pthread_exit_wrapper calls this on the dying thread, the only one that may unlock. */
+void ios_user_lock_thread_exit(void)
+{
+    unsigned int depth;
+
+    if (user_lock_thread != GetCurrentThreadId()) return;
+    depth = user_lock_rec;
+    dprintf( 2, "[user-lock] 0.1.743 thread %04x exits holding the USER lock (depth %u): released\n",
+             (unsigned int)GetCurrentThreadId(), depth );
+    while (depth--) user_unlock();
+}
+
 void user_check_not_lock(void)
 {
     if (user_lock_thread == GetCurrentThreadId())

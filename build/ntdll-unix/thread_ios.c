@@ -1290,6 +1290,12 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
                        "exiting cleanly (n=%lu) rev=ml558\n", noteb_n);
         pthread_exit( UIntToPtr(status) );
     }
+    {
+        /* BCD 743: give back win32u's USER lock if this thread dies holding it
+         * (build/win32u-unix/sysparams_ios.c); weak, so ntdll still links alone. */
+        extern void ios_user_lock_thread_exit( void ) __attribute__((weak));
+        if (ios_user_lock_thread_exit) ios_user_lock_thread_exit();
+    }
     close( ntdll_get_thread_data()->alert_fd );
     close( ntdll_get_thread_data()->wait_fd[0] );
     close( ntdll_get_thread_data()->wait_fd[1] );

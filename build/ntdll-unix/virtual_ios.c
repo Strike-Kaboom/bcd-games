@@ -32859,6 +32859,8 @@ static SIZE_T ios_thread_stack_floor(void)
 /***********************************************************************
  *           virtual_alloc_thread_stack
  */
+static NTSTATUS ios_cef_game_stack( struct file_view **, size_t, unsigned int );   /* BCD 743, next to ios_cef_game_view */
+
 NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                      SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page )
 {
@@ -32930,6 +32932,12 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 
     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
                        limit_low, limit_high, 0 );
+#ifdef WINE_IOS
+    /* BCD 743: the game's stacks may also come out of Steam's B1 hold ([cef-game]) once the
+     * native map has no gap left; never a 32-bit stack, whose ceiling is its guest window. */
+    if (status == STATUS_NO_MEMORY && !limit_high && limit_low < IOS_CEF_HOLD_BASE)
+        status = ios_cef_game_stack( &view, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+#endif
     if (status != STATUS_SUCCESS) goto done;
 
 #ifdef VALGRIND_STACK_REGISTER
@@ -35372,6 +35380,25 @@ static NTSTATUS ios_cef_game_view( struct file_view **out, void *hint, size_t si
         top = (uintptr_t)busy->base;
     }
     return STATUS_NO_MEMORY;
+}
+
+/* BCD 743: virtual_alloc_thread_stack's fallback (under virtual_mutex). 2026-12-01 19-47-28:
+ * "NO GAP FITS size=0x810000 ... largest gap 6 MB" and eldenring.exe's "[thr-create] FAILED at
+ * stack" while the hold was untouched; only allocate_virtual_memory could reach it. Same game-only
+ * rule and placement; the free and protect paths already accept the game's views in the hold. */
+static NTSTATUS ios_cef_game_stack( struct file_view **out, size_t size, unsigned int vprot )
+{
+    static unsigned said;
+    NTSTATUS status = ios_cef_game_view( out, NULL, size, granularity_mask, vprot );
+
+    if (!status)
+        dprintf( 2, "[cef-game] 0.1.743 thread stack of %zu KiB at %p\n", size >> 10, (*out)->base );
+    else if (ios_cef_game_image() && said++ < 4)
+        dprintf( 2, "[cef-game] 0.1.743 no thread stack of %zu KiB in the hold (state %d): %s\n", size >> 10,
+                 __atomic_load_n( &ios_cef_hold_state, __ATOMIC_ACQUIRE ),
+                 __atomic_load_n( &ios_cef_hold_state, __ATOMIC_ACQUIRE ) > 0 ? "it is full"
+                 : "Steam's B1 view is missing, touched or overlapped, or the hold was quarantined" );
+    return status;
 }
 
 static void ios_cef_tag_b1( void *base, size_t size )
