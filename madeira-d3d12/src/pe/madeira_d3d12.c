@@ -19359,6 +19359,40 @@ static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap
             }
         }
         if (!r->buffer) r->buffer = MTLDevice_newBuffer(d->mtl_device, &info);
+        /* madeira-bcd 0.1.744 (Elden Ring, 2026-12-02 01-00-25): Metal places its own storage where the kernel finds room, and with
+         * the map full ("NO GAP FITS ... largest gap 8 MB") it refused 16 buffers here (E_OUTOFMEMORY) while the game's [cef-game]
+         * hold had used 1.3 of its 8 GB; the game then read NULL+0x20. A buffer Metal refuses, of any heap type and size, retries
+         * once on VirtualAlloc storage (which reaches the hold) handed to Metal as a Shared no-copy buffer, as ml1154 does. A DEFAULT
+         * one stays GPU-only to the application (r->cpu below). The counters are what res_Release takes back for an own_mem buffer
+         * of this heap type, so they balance; an opt-in default-buffer-swap-max-mb counts these bytes as moved too. */
+        if (!r->buffer && !d->device_lost) {
+            static volatile LONG said, kept; static volatile LONG64 kept_bytes;
+            SIZE_T len = (SIZE_T)((info.length + 0xffff) & ~(UINT64)0xffff);
+            void *mem = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            const UINT64 want = info.length;
+            if (mem) {
+                const UINT64 back = (r->size + 0xffff) & ~(UINT64)0xffff;   /* res_Release's amount */
+                const enum WMTResourceOptions opts = info.options;
+                info.length = len; info.memory.ptr = mem; info.gpu_address = 0;
+                info.options = (enum WMTResourceOptions)(WMTResourceStorageModeShared | unt_flag);
+                r->buffer = MTLDevice_newBuffer(d->mtl_device, &info);
+                if (r->buffer) {
+                    r->own_mem = mem;   /* released (after the GPU) by the ml1154 path in res_Release */
+                    InterlockedExchangeAdd64(&g_upload_swap_bytes, (LONG64)back); InterlockedIncrement(&g_upload_swap_n);
+                    if (heap_type == D3D12_HEAP_TYPE_DEFAULT) { InterlockedExchangeAdd64(&g_defswap_bytes, (LONG64)back); InterlockedIncrement(&g_defswap_n); }
+                    InterlockedIncrement(&kept); InterlockedExchangeAdd64(&kept_bytes, (LONG64)len);
+                } else {
+                    VirtualFree(mem, 0, MEM_RELEASE);
+                    info.length = want; info.memory.ptr = NULL; info.gpu_address = 0; info.options = opts;
+                }
+            }
+            if (InterlockedIncrement(&said) <= 24)
+                d3d12_log("[madeira-d3d12] 0.1.744 newBuffer fallback: Metal refused a %llu KB %s buffer (heap type %u, flags %#x); "
+                          "on our storage %p: %s; %ld kept so far, %lld MB\n",
+                          (unsigned long long)(want >> 10), ph ? "placed" : "committed", (unsigned)heap_type, (unsigned)desc->Flags, mem,
+                          r->buffer ? "Metal accepted it" : mem ? "Metal REFUSED it too" : "VirtualAlloc found no room",
+                          (long)kept, (long long)(kept_bytes >> 20));
+        }
         if (!r->buffer) { free(r); return mad_creation_failure(d, "newBuffer"); }
         if (!r->placed_heap) {
             mad_acct(r, heap_type == D3D12_HEAP_TYPE_DEFAULT ? MAD_CAT_BUF_PRIVATE : MAD_CAT_BUF_SHARED, info.length, +1);   /* ml1057 */
