@@ -41,9 +41,26 @@ check(all(f'(uintptr_t){p} >= (uintptr_t)base && (uintptr_t){p} < (uintptr_t)bas
 check('ios_wc_old_prot_report( old, new_prot, ios_wc_image, ios_wow_base() != 0, 1, &wc_changed )' in guard,
       'it reports the same old protection the opt-in WRITECOPY path would')
 late = fn[fn.index('    if (status == STATUS_SUCCESS)\n    {', setp):]
-check(re.search(r'if \(!ios_ntprotect_early_stored\)[^\n]*\n#endif\n        \{\n            \*addr_ptr = base;', late) is not None,
+check(re.search(r'if \(!ios_ntprotect_early_stored\)[^\n]*\n#endif\n        \{\n            IOS_NTPROTECT_OUT\( addr_ptr, base \);', late) is not None,
       'the stores after a successful change are skipped when the early store ran')
 check('if (ios_wc_old_prot_enabled() && !ios_ntprotect_early_stored)' in late, 'so is the WRITECOPY rewrite')
+
+# 0.1.741 (Elden Ring + Seamless Co-op): ersc.dll's OldProtect lies in a page FEX write-traps (Wine vprot READ|EXEC), and the plain
+# store `*old_prot = old` was a host fault inside this system call (NtProtectVirtualMemory+0x848) that corrupted the live syscall frame.
+helper = src[src.index('static int ios_ntprotect_out_store( void *dst, const void *src, SIZE_T size )'):]
+helper = helper[:helper.index('\n}\n')]
+local = fn[fn.index('/* Fix the parameters */'):]
+check(not re.search(r'\*(old_prot|addr_ptr|size_ptr) = ', local),
+      '0.1.741: no plain out-parameter store is left on the local path; each goes through IOS_NTPROTECT_OUT')
+check(local.count('IOS_NTPROTECT_OUT( old_prot, ') == 5, '0.1.741: early, late, both WRITECOPY rewrites and the failure value use it')
+check('(get_unix_prot( vprot ) & PROT_WRITE) || (vprot & (VPROT_WRITEWATCH | VPROT_GUARD))' in helper and 'memcpy( at, from, len );' in helper,
+      '0.1.741: a writable page (or one Wine repairs itself) keeps the plain store')
+check(all(s in helper for s in ('server_enter_uninterrupted_section( &virtual_mutex, &sigset );', 'mach_vm_write( mach_task_self(),',
+                                'ios_jit_anon_alias_find_cover( at, len, &rw, NULL )', 'mprotect_range( at, len, VPROT_WRITE, VPROT_EXEC )',
+                                'mprotect_range( at, len, 0, 0 );', 'server_leave_uninterrupted_section( &virtual_mutex, &sigset );')),
+      '0.1.741: otherwise mach_vm_write, the RWX alias, or the page opened for the one store and given its protection back, under virtual_mutex')
+check('if (ios_ntprotect_out_failed) status = STATUS_ACCESS_VIOLATION;' in late,
+      '0.1.741: an out-parameter that cannot be written fails the call (STATUS_ACCESS_VIOLATION), never a host fault')
 
 model = r'''
 #include <stdio.h>

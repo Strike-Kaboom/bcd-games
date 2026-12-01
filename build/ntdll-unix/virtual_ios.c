@@ -42500,6 +42500,82 @@ static void ios_ec_hook_report( int idx, const unsigned char *pe, const unsigned
 #include "ios_wc_old_prot.h"
 #endif
 
+#ifdef WINE_IOS
+/* madeira-bcd 0.1.741 (Elden Ring + Seamless Co-op, ersc.dll; 740 logs steam.exe-2026-12-01_10-05-46 and _12-35-23): NtProtectVirtualMemory
+ * writes its out-parameters without a host fault.
+ *
+ * ersc.dll's protector keeps its OldProtect variable inside its own executable section. FEX write-traps each 16 KB host page it has
+ * translated code from by making the page read-only through NtProtectVirtualMemory (Wine's vprot reads READ|EXEC while the guest
+ * still owns a writable page), so the late store `*old_prot = old` faulted inside this system call (NtProtectVirtualMemory+0x848).
+ * Darwin reports that as SIGBUS; the exception went to the guest on the thread's kernel stack while this call's syscall frame was
+ * live, and FEX's handler re-entered the system call dispatcher (NtProtectVirtualMemory to untrap the page, NtContinue) on that same
+ * frame and stack. Build 740 then replayed the tail of this function forever (run 1, MADEIRA_SMC_HOT_PAGE=8), or the guest's next
+ * exception record was overwritten by the text of a log line and the process ended with exit code 0x6c6d205d, "] ml" (run 2,
+ * MADEIRA_SMC_HOT_PAGE=1).
+ *
+ * A page whose vprot lacks write (and is not a write-watch or guard page, which Wine's own fault path repairs) is written through the
+ * kernel instead, as ios_self_write does: mach_vm_write when the host page takes it, the anonymous RWX alias when there is one, else,
+ * for a readable executable page, the host page is opened for the one write and given Wine's protection back, all under
+ * virtual_mutex. FEX's write trap stays in place for the guest; the bytes written are an out-parameter, not translated code.
+ * 1 when every byte was stored; 0 makes the call fail with STATUS_ACCESS_VIOLATION, as Windows fails an output it cannot write. */
+static int ios_ntprotect_out_store( void *dst, const void *src, SIZE_T size )
+{
+    extern int ios_jit_anon_alias_find_cover( void *, size_t, void **, void ** );
+    static volatile int said;
+    SIZE_T done = 0;
+
+    while (done < size)
+    {
+        char *at = (char *)dst + done;
+        const char *from = (const char *)src + done;
+        SIZE_T len = min( size - done, page_mask + 1 - ((ULONG_PTR)at & page_mask) );
+        BYTE vprot = get_page_vprot( at );
+        sigset_t sigset;
+        void *rw;
+        int ok, path = 0;
+
+        if (!(vprot & VPROT_COMMITTED) || (get_unix_prot( vprot ) & PROT_WRITE) || (vprot & (VPROT_WRITEWATCH | VPROT_GUARD)))
+        {
+            memcpy( at, from, len );   /* as before: a writable page, memory outside Wine's views, or a fault Wine repairs */
+            done += len;
+            continue;
+        }
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        vprot = get_page_vprot( at );
+        if ((ok = !mach_vm_write( mach_task_self(), (mach_vm_address_t)(ULONG_PTR)at, (vm_offset_t)from, len ))) path = 1;
+        if (!ok)
+        {
+            pthread_mutex_lock( &ios_pool_lock );   /* after virtual_mutex, as everywhere */
+            if ((ok = ios_jit_anon_alias_find_cover( at, len, &rw, NULL ))) memcpy( rw, from, len );
+            pthread_mutex_unlock( &ios_pool_lock );
+            if (ok) path = 2;
+        }
+        if (!ok && (vprot & (VPROT_COMMITTED | VPROT_READ | VPROT_EXEC)) == (VPROT_COMMITTED | VPROT_READ | VPROT_EXEC) &&
+            !mprotect_range( at, len, VPROT_WRITE, VPROT_EXEC ))
+        {
+            ok = !mach_vm_write( mach_task_self(), (mach_vm_address_t)(ULONG_PTR)at, (vm_offset_t)from, len );
+            mprotect_range( at, len, 0, 0 );
+            if (ok) path = 3;
+        }
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        if (said < 16 && __sync_add_and_fetch( &said, 1 ) <= 16)
+            dprintf( 2, "[ntprotect-out] 0.1.741 tid=%04x out-parameter %p (%lu bytes) on a page Wine keeps without write (vprot=0x%02x): %s\n",
+                     (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, at, (unsigned long)len, (unsigned)vprot,
+                     path == 1 ? "written through the kernel" : path == 2 ? "written through its RWX alias" :
+                     path == 3 ? "written with the host page opened for the one store (write trap kept)" :
+                     "NOT writable: the call fails with STATUS_ACCESS_VIOLATION" );
+        if (!ok) return 0;
+        done += len;
+    }
+    return 1;
+}
+#define IOS_NTPROTECT_OUT( ptr, value ) \
+    do { __typeof__(*(ptr)) ios_out_value_ = (value); \
+         if (!ios_ntprotect_out_store( (ptr), &ios_out_value_, sizeof(ios_out_value_) )) ios_ntprotect_out_failed = 1; } while (0)
+#else
+#define IOS_NTPROTECT_OUT( ptr, value ) (*(ptr) = (value))
+#endif
+
 /***********************************************************************
  *             NtProtectVirtualMemory   (NTDLL.@)
  *             ZwProtectVirtualMemory   (NTDLL.@)
@@ -42518,6 +42594,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 #ifdef WINE_IOS
     int ios_wc_image = 0;   /* ajan18: the range is in an image view (set under the virtual mutex) */
     int ios_ntprotect_early_stored = 0;   /* round 668: the out-parameters were written before set_protection */
+    int ios_ntprotect_out_failed = 0;     /* 0.1.741: an out-parameter could not be written (IOS_NTPROTECT_OUT) */
 #endif
 
 #ifdef WINE_IOS
@@ -42653,13 +42730,13 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                 ((uintptr_t)size_ptr >= (uintptr_t)base && (uintptr_t)size_ptr < (uintptr_t)base + size))
             {
                 static int early_said;
-                *addr_ptr = base;
-                *size_ptr = size;
-                *old_prot = old;
+                IOS_NTPROTECT_OUT( addr_ptr, base );
+                IOS_NTPROTECT_OUT( size_ptr, size );
+                IOS_NTPROTECT_OUT( old_prot, old );
                 if (ios_wc_old_prot_enabled())   /* the same value the store below would report */
                 {
                     int wc_changed = 0;
-                    *old_prot = ios_wc_old_prot_report( old, new_prot, ios_wc_image, ios_wow_base() != 0, 1, &wc_changed );
+                    IOS_NTPROTECT_OUT( old_prot, ios_wc_old_prot_report( old, new_prot, ios_wc_image, ios_wow_base() != 0, 1, &wc_changed ) );
                 }
                 ios_ntprotect_early_stored = 1;
                 if (early_said++ < 8)
@@ -42765,9 +42842,9 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         if (!ios_ntprotect_early_stored)   /* round 668: already written before the change (the page may be read-only now) */
 #endif
         {
-            *addr_ptr = base;
-            *size_ptr = size;
-            *old_prot = old;
+            IOS_NTPROTECT_OUT( addr_ptr, base );
+            IOS_NTPROTECT_OUT( size_ptr, size );
+            IOS_NTPROTECT_OUT( old_prot, old );
         }
 
 #ifdef WINE_IOS
@@ -42777,7 +42854,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         {
             int wc_changed = 0;
 
-            *old_prot = ios_wc_old_prot_report( old, new_prot, ios_wc_image, ios_wow_base() != 0, 1, &wc_changed );
+            IOS_NTPROTECT_OUT( old_prot, ios_wc_old_prot_report( old, new_prot, ios_wc_image, ios_wow_base() != 0, 1, &wc_changed ) );
             if (wc_changed || (new_prot == PAGE_READONLY && ios_wc_image && ios_wow_base()))
             {
                 static int wc_n;
@@ -42789,6 +42866,8 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                              wc_n, base, (unsigned long)size, (unsigned)old, (unsigned)*old_prot );
             }
         }
+        /* 0.1.741: the protection is changed; an out-parameter that could not be written fails the call, as on Windows */
+        if (ios_ntprotect_out_failed) status = STATUS_ACCESS_VIOLATION;
 #endif
 
 #ifdef WINE_IOS
@@ -43293,7 +43372,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         }
 #endif
     }
-    else *old_prot = PAGE_NOACCESS;
+    else IOS_NTPROTECT_OUT( old_prot, PAGE_NOACCESS );
     /* After the existing IAT sync, observe both copies without touching them. */
 #ifdef WINE_IOS
     ios_trace_image_patch( ios_patch_requested, ios_patch_length, new_prot, status );

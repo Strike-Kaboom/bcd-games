@@ -10020,6 +10020,44 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
 }
 
 
+#ifdef WINE_IOS
+static BOOL handle_syscall_fault( ucontext_t *context, EXCEPTION_RECORD *rec );
+
+/* madeira-bcd 0.1.741: AN ACCESS VIOLATION OF HOST CODE INSIDE A LIVE SYSTEM CALL FAILS THE CALL; IT NEVER BECOMES A GUEST EXCEPTION.
+ *
+ * Darwin reports a write-permission fault as SIGBUS, and bus_handler only failed the call when the system call had a __TRY (ajan11's
+ * ios_bus_syscall_fault); without one the exception was raised to the guest on the thread's kernel stack, below the live syscall
+ * frame. Every system call the guest's handlers then make (FEX untraps an SMC page with NtProtectVirtualMemory, NtContinue,
+ * NtSetContextThread) runs on that same frame and stack. Elden Ring + Seamless Co-op on 740, ersc.dll's OldProtect variable in a page
+ * FEX write-traps (NtProtectVirtualMemory+0x848, `*old_prot = old`): run 1 replayed the tail of NtProtectVirtualMemory forever
+ * through the overwritten frame; run 2 (steam.exe-2026-12-01_12-35-23, L29370-L29395) went on with the guest's handlers on the
+ * kernel stack until NtSetContextThread's own [set-ctx] log line overwrote the next exception record ("code=6c6d205d" is "] ml",
+ * "addr=3D64697420343223" is "#24 tid="): "Exception frame is not in stack limits", NtTerminateProcess( exit_code=0x6c6d205d ).
+ *
+ * segv_handler already answers every fault inside a system call this way (handle_syscall_fault, as upstream Wine: the call returns
+ * the exception code, or a __TRY's __EXCEPT runs). This does the same for the other signal paths, for an access violation whose
+ * stack pointer is on the kernel stack and whose pc is not FEX's code. NtProtectVirtualMemory itself no longer faults there
+ * (virtual_ios.c, ios_ntprotect_out_store); this keeps any other host fault in a system call from corrupting the frame. */
+static int ios_syscall_host_fault_fails_call( ucontext_t *sigcontext, EXCEPTION_RECORD *rec )
+{
+    static volatile int said;
+    uintptr_t pc = (uintptr_t)PC_sig(sigcontext), lr = (uintptr_t)LR_sig(sigcontext);
+
+    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return 0;
+    if (!NtCurrentTeb() || !is_inside_syscall( SP_sig(sigcontext) )) return 0;
+    if (ios_ajan2_pc_is_jit( pc )) return 0;   /* FEX's generated code: its faults are the guest's, as before */
+    if (!handle_syscall_fault( sigcontext, rec )) return 0;
+    if (said < 16 && __sync_add_and_fetch( &said, 1 ) <= 16)
+        dprintf( 2, "[syscall-fault] 0.1.741 tid=%04x host pc=%p lr=%p %s %p inside a system call: the call fails with %08x instead of "
+                    "an exception on the kernel stack\n",
+                 (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, (void *)pc, (void *)lr,
+                 rec->NumberParameters > 0 && rec->ExceptionInformation[0] == 1 ? "write to" :
+                 rec->NumberParameters > 0 && rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
+                 rec->NumberParameters > 1 ? (void *)rec->ExceptionInformation[1] : NULL, (unsigned)rec->ExceptionCode );
+    return 1;
+}
+#endif
+
 /***********************************************************************
  *           setup_exception
  *
@@ -10031,6 +10069,7 @@ static void setup_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec )
 
     rec->ExceptionAddress = (void *)PC_sig(sigcontext);
 #ifdef WINE_IOS
+    if (ios_syscall_host_fault_fails_call( sigcontext, rec )) return;   /* 0.1.741, see above */
     /* task#34 guest-exception-DISPATCH: when the faulting pc is inside a
      * JIT-pool IMAGE COPY, the guest-visible record must carry the PE VA —
      * handlers compare ExceptionAddress against module bounds and the SEH
