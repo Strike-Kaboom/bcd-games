@@ -20539,6 +20539,23 @@ static HRESULT STDMETHODCALLTYPE device_CreateDescriptorHeap(ID3D12Device *This,
         bi.length = (uint64_t)sizeof(struct mad_descriptor) * (desc->NumDescriptors ? desc->NumDescriptors : 1);
         bi.options = mad_cpu_buf_opts();   /* madeira-m5 untracked-cpu-bufs */
         h->buffer = MTLDevice_newBuffer(d->mtl_device, &bi);
+        if (!h->buffer) {
+            /* madeira-bcd 0.1.742: Metal places its own shared storage where the kernel finds room, and with Steam's CEF pools
+             * and a second game process in the map there was none: Elden Ring's 1,000,000-descriptor heap (24 MB) failed right
+             * after "[mmap-place] NO GAP FITS ... largest gap 10 MB" (steam.exe-2026-12-01_16-59-07). Storage WE allocate goes
+             * through Wine's placement, which can still find room (the game's share of Steam's B1, [cef-game]); handed to
+             * Metal as a no-copy buffer as ml1154 does. Never freed: the buffer is kept past heap_Release (see there). */
+            SIZE_T len = (SIZE_T)((bi.length + 0xffff) & ~(UINT64)0xffff);
+            void *mem = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            UINT64 want = bi.length;
+            if (mem) {
+                bi.length = len; bi.memory.ptr = mem; bi.gpu_address = 0;
+                h->buffer = MTLDevice_newBuffer(d->mtl_device, &bi);
+                if (!h->buffer) { VirtualFree(mem, 0, MEM_RELEASE); bi.length = want; bi.memory.ptr = NULL; }
+            }
+            d3d12_log("[madeira-d3d12] 0.1.742 descriptor heap buffer (%llu MB): Metal found no room; on our storage %p: %s\n",
+                      (unsigned long long)(want >> 20), mem, h->buffer ? "Metal accepted it" : "FAILED too");
+        }
         if (!h->buffer) { free(h); return mad_creation_failure(d, "descriptor heap buffer"); }
         mad_resident(d, h->buffer);   /* madeira-m5 0.1.728: keep shader-visible descriptor heap resident in d->resset */
         h->cpu = (struct mad_descriptor *)bi.memory.ptr;

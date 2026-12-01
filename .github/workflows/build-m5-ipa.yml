@@ -89,6 +89,7 @@ jobs:
           python3 tests/host/check-ntdll-sync.py
           python3 tests/host/check-ntprotect-early-store.py
           python3 tests/host/check-syscall-fault-loop.py
+          python3 tests/host/check-image-high-band.py
           python3 tests/host/check-sched-hints.py
           python3 tests/host/check-ota-variants.py
           python3 tests/host/check-notices.py

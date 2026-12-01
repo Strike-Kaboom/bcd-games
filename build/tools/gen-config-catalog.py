@@ -910,6 +910,13 @@ OVERLAY = {
     "env.MADEIRA_IMAGE_LOW_ALIAS": {"category": "Memory & JIT pool", "kind": "bool", "default": "0", "title": "Low name for a narrowed image address",
                 "note": "Default off. 1: a 64-bit image whose preferred address is below 4 GB (mapped higher here) also answers at the low 32 bits of its address, for a program that "
                         "narrows its module handle to 32 bits; the table of low names holds 48 entries instead of 16. Set it in the game's own file; read at session start."},
+    # madeira-bcd image-high-band (build 742; Elden Ring + Seamless Co-op): virtual_ios.c ios_image_high_band_wanted
+    "env.MADEIRA_IMAGE_HIGH_BAND": {"category": "Memory & JIT pool", "kind": "text", "default": "", "title": "Programs placed in the high guest band",
+                "note": "Unset by default. Program file names (any case, ';' or ',' between them, e.g. eldenring.exe): such a 64-bit program that can be relocated "
+                        "is placed in the guest band above 0x7000000000 instead of at its preferred address 0x140000000, so a mod that hooks it finds free room "
+                        "for its trampolines within 2 GB of it (Seamless Co-op's ersc.dll). DLLs, builtins and programs without relocations keep their placement. "
+                        "Set it in the game's own file; read each time such a program is mapped. Logged as [image-high-band].",
+                "sources": ["build/ntdll-unix/virtual_ios.c"]},
     "env.MADEIRA_QUERY_CLIP": {"category": "Memory & JIT pool", "kind": "bool", "default": "0", "title": "VirtualQuery calls only allocatable memory free",
                 "note": "Default off. 1: VirtualQuery reports memory no allocation can land in (below the map floor, mappings of iOS itself, the JIT pool) as reserved, not free, "
                         "for a program that looks for a free block near its exe. It asks the kernel about the host's mappings for it. Set it in the game's own file; read at session start."},

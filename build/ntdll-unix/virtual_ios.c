@@ -30234,6 +30234,60 @@ static int ios_image_relax_enabled( void )
 }
 #endif
 
+#ifdef WINE_IOS
+/* madeira-bcd image-high-band (build 742, Elden Ring + Seamless Co-op): env.MADEIRA_IMAGE_HIGH_BAND names programs (file
+ * names, any case, ';' or ',' between them: "eldenring.exe") that are placed in the guest band [ios_usable_va_floor, furniture
+ * ceiling] instead of at their preferred base (0x140000000) or in the first gap above 4 GB. Only a 64-bit program that can move:
+ * not a DLL, not a builtin, relocations kept and IMAGE_FLAGS_ImageDynamicallyRelocated set.
+ *
+ * Measured (steam.exe-2026-12-01_16-59-07 and 17-06-50, 0.1.741): ersc.dll hooks eldenring.exe through 1 MiB RWX trampolines
+ * it must place within +-2 GB of the exe. Below 0x180000000 the mappable VA is the executable window, the JIT pool, image
+ * copies and iOS's own memory, none of it a Wine view, so VirtualQuery calls it free: every
+ * NtAllocateVirtualMemory(hint, 0x100000, RESERVE|COMMIT, PAGE_EXECUTE_READWRITE) near the exe at 0x140000000, 0x11fe60000 or
+ * 0x14d370000 failed with c0000018, the hook writer got NULL and faulted at ersc.dll+0x3859a. The same exe relocated to
+ * 0x72b8390000 got its trampolines and reached D3D12CreateDevice.
+ *
+ * Read at each such mapping (see ios_image_relax_enabled); unset or empty: placement as before. */
+static __thread int ios_image_high_band_request;
+
+static int ios_image_high_band_wanted( const UNICODE_STRING *nt_name, const struct pe_image_info *info, BOOL is_builtin )
+{
+    const char *list = getenv( "MADEIRA_IMAGE_HIGH_BAND" );
+    const WCHAR *name;
+    size_t n, i, k, len;
+
+    if (!list || !*list || is_builtin || !nt_name || !nt_name->Buffer) return 0;
+    if (info->machine != IMAGE_FILE_MACHINE_AMD64 ||
+        (info->image_charact & (IMAGE_FILE_DLL | IMAGE_FILE_RELOCS_STRIPPED)) ||
+        !(info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated)) return 0;
+    n = nt_name->Length / sizeof(WCHAR);
+    for (i = n; i && nt_name->Buffer[i - 1] != '\\' && nt_name->Buffer[i - 1] != '/'; i--) ;
+    name = nt_name->Buffer + i;
+    n -= i;
+    while (*list)
+    {
+        while (*list == ' ') list++;
+        len = strcspn( list, ";," );
+        for (k = len; k && list[k - 1] == ' '; k--) ;
+        if (k == n && n)
+        {
+            for (i = 0; i < n; i++)
+            {
+                WCHAR c = name[i], l = (unsigned char)list[i];
+
+                if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (l >= 'A' && l <= 'Z') l += 'a' - 'A';
+                if (c != l) break;
+            }
+            if (i == n) return 1;
+        }
+        list += len;
+        if (*list) list++;
+    }
+    return 0;
+}
+#endif
+
 static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_info *image_info, SIZE_T size,
                                 ULONG_PTR limit_low, ULONG_PTR limit_high, ULONG alloc_type,
                                 BOOL is_builtin )
@@ -30335,6 +30389,26 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
             limit_high = ios_furniture_ceiling ? min( (ULONG_PTR)user_space_limit, ios_furniture_ceiling - 1 )
                                                : (ULONG_PTR)user_space_limit;
     }
+
+#ifdef WINE_IOS
+    /* madeira-bcd image-high-band (build 742): see ios_image_high_band_wanted. Bottom-up from the band's floor and under the
+     * furniture ceiling (FEX takes a guest RIP at or above 0x7400000000 for a host one), so the preferred base is never tried
+     * and the executable window is not released to it. Nothing placed there: the placement below, as before. */
+    if (ios_image_high_band_request && !wow_image && !hook_zone)
+    {
+        static unsigned hb_n;
+        ULONG_PTR hb_low = max( limit_low, ios_usable_va_floor );
+        ULONG_PTR hb_high = ios_hook_zone_ceiling( hb_low, limit_high );
+
+        ios_image_high_band_request = 0;
+        status = hb_low < hb_high ? map_view( view_ret, NULL, size, 0, vprot, hb_low, hb_high, 0 ) : STATUS_NO_MEMORY;
+        if (hb_n++ < 16)
+            dprintf( 2, "[image-high-band] program image of 0x%lx bytes (preferred base %#llx) %s %p in [%p,%p] rev=742\n",
+                     (unsigned long)size, (unsigned long long)image_info->base, status ? "NOT placed, as before:" : "placed at",
+                     status ? NULL : (*view_ret)->base, (void *)hb_low, (void *)hb_high );
+        if (!status) return status;
+    }
+#endif
 
     /* first try the specified base */
 
@@ -30516,9 +30590,15 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
         SERVER_END_REQ;
     }
 
+#ifdef WINE_IOS
+    ios_image_high_band_request = ios_image_high_band_wanted( nt_name, image_info, is_builtin );   /* madeira-bcd image-high-band */
+#endif
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
     status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type, is_builtin );
+#ifdef WINE_IOS
+    ios_image_high_band_request = 0;
+#endif
     /* ml366: NAME the image whose placement failed. ml365's mmdevapi load
      * returned c0000017 with zero attributable evidence — the [va-scan]
      * FAILED line was storm-gated and nothing tied a placement failure to a
