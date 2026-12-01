@@ -175,10 +175,11 @@ check('one local, set under the lock right after old is computed; the early stor
       and fn.count('ios_wc_old_prot_report(') == 2
       and fn.index('ios_wc_image = (view->protect & SEC_IMAGE) != 0;') < fn.index('ios_wc_old_prot_report(') < early < fn.index('status = set_protection( view, base, size, new_prot );'))
 site = fn.index('if (ios_wc_old_prot_enabled() && !ios_ntprotect_early_stored)')
-check('the report is behind `if (ios_wc_old_prot_enabled())`, right after `*old_prot = old;` in the success branch (not again after the early store), and only the value is touched',
-      fn.index('*old_prot = old;') < site and fn.count('*old_prot = old;') == 2 and fn[site - 400:site].count('*old_prot = old;') == 1
-      and re.search(r'if \(ios_wc_old_prot_enabled\(\) && !ios_ntprotect_early_stored\)\s*\{\s*int wc_changed = 0;\s*\*old_prot = ios_wc_old_prot_report\( old, new_prot, ios_wc_image, ios_wow_base\(\) != 0, 1, &wc_changed \);', fn)
-      and re.search(r'if \(ios_wc_old_prot_enabled\(\)\)   /\* the same value the store below would report \*/\s*\{\s*int wc_changed = 0;\s*\*old_prot = ios_wc_old_prot_report\( old, new_prot, ios_wc_image, ios_wow_base\(\) != 0, 1, &wc_changed \);', fn))
+# 0.1.741: the out-parameter stores go through IOS_NTPROTECT_OUT (virtual_ios.c, ios_ntprotect_out_store: no host fault inside the call)
+check('the report is behind `if (ios_wc_old_prot_enabled())`, right after the `old_prot = old` store in the success branch (not again after the early store), and only the value is touched',
+      fn.index('IOS_NTPROTECT_OUT( old_prot, old );') < site and fn.count('IOS_NTPROTECT_OUT( old_prot, old );') == 2 and fn[site - 400:site].count('IOS_NTPROTECT_OUT( old_prot, old );') == 1
+      and re.search(r'if \(ios_wc_old_prot_enabled\(\) && !ios_ntprotect_early_stored\)\s*\{\s*int wc_changed = 0;\s*IOS_NTPROTECT_OUT\( old_prot, ios_wc_old_prot_report\( old, new_prot, ios_wc_image, ios_wow_base\(\) != 0, 1, &wc_changed \) \);', fn)
+      and re.search(r'if \(ios_wc_old_prot_enabled\(\)\)   /\* the same value the store below would report \*/\s*\{\s*int wc_changed = 0;\s*IOS_NTPROTECT_OUT\( old_prot, ios_wc_old_prot_report\( old, new_prot, ios_wc_image, ios_wow_base\(\) != 0, 1, &wc_changed \) \);', fn))
 block = fn[site:fn.index('#endif', site)]
 forbidden = ('set_protection', 'set_vprot', 'mprotect', 'status =', 'return', 'old =', 'base =', 'size =')
 check('the guarded block assigns only *old_prot (no protection call, no status, no return)', not [f for f in forbidden if f in block], str([f for f in forbidden if f in block]))

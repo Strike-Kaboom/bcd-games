@@ -62,7 +62,7 @@ sx = sx[:sx.index("\n}\n")]
 check("0.1.741: setup_exception asks it before anything is built on the faulting stack",
       sx.index("if (ios_syscall_host_fault_fails_call( sigcontext, rec )) return;") < sx.index("setup_raise_exception( sigcontext, rec, &context );"))
 check("0.1.741: handle_syscall_fault is declared before its first use",
-      src.index("static BOOL handle_syscall_fault( ucontext_t *context, EXCEPTION_RECORD *rec );") < src.index("static int ios_syscall_host_fault_fails_call("))
+      src.index("static BOOL handle_syscall_fault( ucontext_t *, EXCEPTION_RECORD * );   /* defined below */") < src.index("static int ios_syscall_host_fault_fails_call("))
 check("0.1.741: 740's [ec-bounce-macho] native resume is kept", "[ec-bounce-macho] native resume kept for host Mach-O pc=%p lr=%p" in src)
 rules = (root / "build/tools/autotune_rules.py").read_text()
 check("auto-tune names it fixed in 630", '"id": "syscall-fault-loop-guard"' in rules)

@@ -10021,7 +10021,7 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
 
 
 #ifdef WINE_IOS
-static BOOL handle_syscall_fault( ucontext_t *context, EXCEPTION_RECORD *rec );
+static BOOL handle_syscall_fault( ucontext_t *, EXCEPTION_RECORD * );   /* defined below */
 
 /* madeira-bcd 0.1.741: AN ACCESS VIOLATION OF HOST CODE INSIDE A LIVE SYSTEM CALL FAILS THE CALL; IT NEVER BECOMES A GUEST EXCEPTION.
  *

@@ -42494,13 +42494,6 @@ static void ios_ec_hook_report( int idx, const unsigned char *pe, const unsigned
 
 
 #ifdef WINE_IOS
-/* ajan18-bnet-cef (build 597): env.MADEIRA_PROTECT_WRITECOPY_AS_RW = 1 (Battle.net's launcher entry only): a 32-bit program that write-protects
- * an image data page it has written (V8's flag freeze, Battle.net's Chromium renderers) is told the old protection was PAGE_READWRITE, as on
- * Windows, not the recorded PAGE_WRITECOPY. See ios_wc_old_prot.h. */
-#include "ios_wc_old_prot.h"
-#endif
-
-#ifdef WINE_IOS
 /* madeira-bcd 0.1.741 (Elden Ring + Seamless Co-op, ersc.dll; 740 logs steam.exe-2026-12-01_10-05-46 and _12-35-23): NtProtectVirtualMemory
  * writes its out-parameters without a host fault.
  *
@@ -42576,6 +42569,13 @@ static int ios_ntprotect_out_store( void *dst, const void *src, SIZE_T size )
 #define IOS_NTPROTECT_OUT( ptr, value ) (*(ptr) = (value))
 #endif
 
+#ifdef WINE_IOS
+/* ajan18-bnet-cef (build 597): env.MADEIRA_PROTECT_WRITECOPY_AS_RW = 1 (Battle.net's launcher entry only): a 32-bit program that write-protects
+ * an image data page it has written (V8's flag freeze, Battle.net's Chromium renderers) is told the old protection was PAGE_READWRITE, as on
+ * Windows, not the recorded PAGE_WRITECOPY. See ios_wc_old_prot.h. */
+#include "ios_wc_old_prot.h"
+#endif
+
 /***********************************************************************
  *             NtProtectVirtualMemory   (NTDLL.@)
  *             ZwProtectVirtualMemory   (NTDLL.@)
@@ -42594,6 +42594,8 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
 #ifdef WINE_IOS
     int ios_wc_image = 0;   /* ajan18: the range is in an image view (set under the virtual mutex) */
     int ios_ntprotect_early_stored = 0;   /* round 668: the out-parameters were written before set_protection */
+#endif
+#ifdef WINE_IOS
     int ios_ntprotect_out_failed = 0;     /* 0.1.741: an out-parameter could not be written (IOS_NTPROTECT_OUT) */
 #endif
 
@@ -42866,6 +42868,8 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
                              wc_n, base, (unsigned long)size, (unsigned)old, (unsigned)*old_prot );
             }
         }
+#endif
+#ifdef WINE_IOS
         /* 0.1.741: the protection is changed; an out-parameter that could not be written fails the call, as on Windows */
         if (ios_ntprotect_out_failed) status = STATUS_ACCESS_VIOLATION;
 #endif
