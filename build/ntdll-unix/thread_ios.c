@@ -2570,6 +2570,11 @@ void abort_process( int status )
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     ERR( "abort_process: status=0x%x — tearing down this pseudo-process only (ml937; was _exit, which killed the app)\n",
          (unsigned int)status );
+    {
+        /* BCD 743: the last thread of a process leaves through here, not pthread_exit_wrapper */
+        extern void ios_user_lock_thread_exit( void ) __attribute__((weak));
+        if (ios_user_lock_thread_exit) ios_user_lock_thread_exit();
+    }
     process_exit_wrapper( get_unix_exit_code( status ));
     /* noreturn */
 #endif

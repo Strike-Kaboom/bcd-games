@@ -79,8 +79,12 @@ pew = pew[:pew.index("\n}\n")]
 hook = "        if (ios_user_lock_thread_exit) ios_user_lock_thread_exit();\n"
 check("pthread_exit_wrapper gives the USER lock back after the no-TEB exit and before it closes the server fds, through a weak symbol",
       pew.count(hook) == 1 and "extern void ios_user_lock_thread_exit( void ) __attribute__((weak));" in pew
-      and pew.index("if (!NtCurrentTeb())") < pew.index(hook) < pew.index("close( ntdll_get_thread_data()->alert_fd );")
-      and thread.count("ios_user_lock_thread_exit") == 3)
+      and pew.index("if (!NtCurrentTeb())") < pew.index(hook) < pew.index("close( ntdll_get_thread_data()->alert_fd );"))
+ap = thread[thread.index("void abort_process( int status )\n{"):]
+ap = ap[:ap.index("\n}\n")]
+check("abort_process (the last thread of a process, which never reaches pthread_exit_wrapper) gives it back before process_exit_wrapper",
+      ap.count(hook) == 1 and ap.index(hook) < ap.index("process_exit_wrapper( get_unix_exit_code( status ));")
+      and thread.count("ios_user_lock_thread_exit") == 6)
 check("win32u defines the hook once, next to user_lock, and it unlocks only for the owning thread",
       sysparams.count("void ios_user_lock_thread_exit(void)\n{") == 1
       and "    if (user_lock_thread != GetCurrentThreadId()) return;\n" in sysparams
