@@ -18,6 +18,7 @@ defines = "\n".join(re.findall(r"^#define (?:IOS_CEF_(?:CAGE_BASE|HOLD_BASE|HOLD
                                r"IOS_VIEW_(?:STEAM_B1|CPPGC)|IOS_SC2_J2_BASE)\s+\S+", source, re.M))
 harness = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>

@@ -1724,7 +1724,7 @@ static void *ios_pool_warmer_thread( void *arg )
                         }
                     }
                     raddr += rsize;
-                    if (++regions > 200000) { dprintf(2, "[phys-map] TRUNCATED at %u regions\n", regions); break; }
+                    if (++regions > 400000) { dprintf(2, "[phys-map] TRUNCATED at %u regions\n", regions); break; }
                 }
                 clock_gettime( CLOCK_MONOTONIC, &pm_t1 );
                 dprintf(2, "[phys-map] rev=ml359 cycle=%u regions=%u total_dirty=%llu MB (walk %ld ms; next in %u "
@@ -9891,6 +9891,23 @@ static int ios_jit_pool_intersects( const void *addr, size_t size )
     return 0;
 }
 
+/* 0.1.745: the end of the JIT pool span holding `a` (A+B RX, its RW alias, region C RX or
+ * C RW), else 0. The same spans ios_jit_pool_intersects refuses. Each is one map entry per
+ * 16 KiB page (2 x 64 x pool MB entries in all), so ios_ml1027_place steps over it whole. */
+static uint64_t ios_jit_pool_span_end( uint64_t a )
+{
+    uint64_t rx = (uint64_t)(uintptr_t)ios_jit_rx_base_global;
+    uint64_t rw = (uint64_t)(uintptr_t)ios_jit_rw_base_global;
+    uint64_t sz = ios_jit_pool_size_global, n = ios_jit_low_size_global;
+
+    if (!sz) return 0;
+    if (rx && a - rx < sz) return rx + sz;
+    if (rw && a - rw < sz) return rw + sz;
+    if (n && a - ios_jit_low_rx_global < n) return ios_jit_low_rx_global + n;
+    if (n && a - ios_jit_low_rw_global < n) return ios_jit_low_rw_global + n;
+    return 0;
+}
+
 /* ml1041: how many 8-byte words can be read upward from `from` without leaving
  * the mapping it sits in.
  *
@@ -10025,10 +10042,10 @@ static void *ios_ml1027_place( size_t size, int prot )
 {
     mach_vm_address_t raddr = 0x100000000ull;   /* below this is images/furniture */
     mach_vm_address_t ceiling = 0;
-    mach_vm_address_t prev_end = 0;
+    mach_vm_address_t prev_end = 0, span_end;
     mach_vm_address_t best_base = 0;
     unsigned long long best_gap = ~0ull;
-    unsigned long long largest = 0;   /* any gap, the JIT pool's included: an upper bound */
+    unsigned long long largest = 0;   /* any gap but those inside a JIT pool span: an upper bound */
     unsigned long epoch = __atomic_load_n( &ios_va_release_epoch, __ATOMIC_RELAXED );
     uint64_t t0 = ios_place_now_ns();
     unsigned regions = 0, gaps = 0;
@@ -10077,15 +10094,21 @@ static void *ios_ml1027_place( size_t size, int prot )
                 !ios_jit_pool_intersects( (void *)prev_end, size ))
             { best_gap = gap; best_base = prev_end; gaps++; }
         }
-        if (raddr + rsize > prev_end) prev_end = raddr + rsize;
+        /* 0.1.745: a JIT pool span is ~75k 16 KiB entries per alias and never a usable gap
+         * (ios_jit_pool_intersects): step over it whole, the gap below it already scored. Its
+         * internal gaps drop out of `largest`, which stays an upper bound on usable ones. The
+         * max() keeps the walk moving when a region straddles the span's end. */
+        span_end = ios_jit_pool_span_end( raddr );
+        if (span_end < raddr + rsize) span_end = raddr + rsize;
+        if (span_end > prev_end) prev_end = span_end;
         /* ADVANCE. Without this, mach_vm_region_recurse keeps returning the SAME
          * region and the walk spins until the cap: the first version of this
          * function reported "200001 regions, highest_mapping_end=0x102d10000" on
          * a map whose regions run past 44G, then derived a bogus 60GB "tail"
          * from that stale prev_end. The existing [phys-map] walk advances like
          * this and completes in ~67k regions. */
-        raddr += rsize;
-        if (++regions > 200000) { truncated = 1; break; }
+        raddr = span_end;
+        if (++regions > 400000) { truncated = 1; break; }
     }
     /* The tail above the highest mapping is free space too, and is the one the
      * gap-sum probes never see. */
@@ -16077,10 +16100,14 @@ static int ios_cef_rehold( void *start, size_t size )
     uintptr_t base = (uintptr_t)start;
     if (!ios_cef_hold_overlaps( base, size ) || base < IOS_CEF_HOLD_BASE || size > IOS_CEF_HOLD_END - base)
         return 0;
+    /* 0.1.745: nothing to restore. mmap of 0 bytes fails (EINVAL) and used to quarantine the hold. */
+    if (!size) return 1;
     if (anon_mmap_fixed( start, size, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
     {
+        int err = errno;
         __atomic_store_n( &ios_cef_hold_state, -1, __ATOMIC_RELEASE );
-        dprintf( 2, "[cef-game] could not restore the native hold at %p; further grants disabled\n", start );
+        dprintf( 2, "[cef-game] could not restore the native hold at %p+0x%zx (errno %d); further grants disabled\n",
+                 start, size, err );
     }
     return 1;
 }
@@ -16098,6 +16125,9 @@ static void unmap_area( void *start, size_t size )
 
     assert( !((UINT_PTR)start & host_page_mask) );
     size = ROUND_SIZE( 0, size, host_page_mask );
+    /* 0.1.745: a 0-length unmap does nothing in stock Wine; keep it so here, before the hold
+     * (map_fixed_area's cleanup after a no-clobber EEXIST on the hold's first page passed 0). */
+    if (!size) return;
     if (!ios_place_release_is_fresh( start, size )) ios_va_release_note();
 
     ios_jit_range_tripwire( "unmap_area", start, size, -1, __builtin_return_address(0) );
@@ -24829,7 +24859,8 @@ failed:
              strerror(errno), base, (char *)base + size, unix_prot );
         status = STATUS_INVALID_PARAMETER;
     }
-    unmap_area( base, start - (char *)base );
+    /* 0.1.745: only what this call mapped needs undoing */
+    if (start > (char *)base) unmap_area( base, start - (char *)base );
     return status;
 }
 

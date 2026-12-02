@@ -92,6 +92,7 @@ jobs:
           python3 tests/host/check-image-high-band.py
           python3 tests/host/check-game-stack-hold-user-lock.py
           python3 tests/host/check-d3d12-newbuffer-fallback.py
+          python3 tests/host/check-cef-rehold-and-walk.py
           python3 tests/host/check-sched-hints.py
           python3 tests/host/check-ota-variants.py
           python3 tests/host/check-notices.py

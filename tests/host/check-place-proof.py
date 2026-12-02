@@ -106,6 +106,7 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
     return start;
 }
 static int ios_jit_pool_intersects( void *p, size_t s ) { (void)p; (void)s; return 0; }
+static uint64_t ios_jit_pool_span_end( uint64_t a ) { (void)a; return 0; }   /* 0.1.745: no JIT pool here */
 static void ios_va_owners_report( const char *why ) { (void)why; }   /* round 624 (agent R S9): the [va-owners] report, log only */
 static uint64_t fake_ns = 1000000000ull;
 static int fake_clock_gettime( int clk, struct timespec *ts )
