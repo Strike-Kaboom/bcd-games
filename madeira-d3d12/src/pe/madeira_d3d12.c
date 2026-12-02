@@ -775,6 +775,10 @@ static LONG g_cb_errors, g_cb_retired, g_null_cbv_bound, g_vis_fallback;
 static LONGLONG g_perf_ecl_ticks, g_perf_present_ticks;   /* ml1119 */
 static int g_async_submit;   /* ml1120: defined with the worker below */
 static LONGLONG g_perf_worker_ticks, g_perf_drain_ticks, g_perf_resetwait_ticks, g_perf_waitjob_ticks; static LONG g_perf_resetwaits, g_perf_jobs;   /* ml1120 */
+/* madeira-m5 0.1.746: list_Reset's ring rewind committing the list's still-open batch (mad_list_rings_rewind -> mad_queue_flush), which
+ * waits for submit_lock while a replay holds it. With per-list release this is where a reset of a list whose argument-ring chunks
+ * the open batch still reads now waits; counted apart from the inflight wait so the two can be told apart. */
+static LONGLONG g_perf_rewind_ticks; static LONG g_perf_rewinds, g_perf_reset_slept;   /* reset_slept: inflight waits that reached Sleep(1) */
 /* madeira-m5 0.1.717 [perf]: which cross-queue Wait edge costs the blocked time. Row = the waiting queue's kind, column = the
  * kind of the queue whose Signal it waited for (the fence's newest queue_Signal; 3 = a CPU-side fence_Signal, or none yet):
  * 0 direct, 1 compute, 2 copy. Ticks and jobs since the last [perf] line. */
@@ -1269,14 +1273,31 @@ static void mad_es_thread_exit(void) {   /* DLL_THREAD_DETACH: the thread's stat
  * screen and the stalls at first draw. QPC ticks, summed over all threads. */
 static volatile LONG64 g_pt_gfx, g_pt_cs, g_pt_conv, g_pt_lib, g_pt_rs, g_pt_realize;
 static volatile LONG g_pn_gfx, g_pn_cs, g_pn_lib, g_pn_rs, g_pn_realize;
+/* madeira-m5 0.1.746: ONE CreateGraphicsPipelineState's split, for the slow-creation line (device_CreateGraphicsPipelineState):
+ * mad_tick units spent converting and building Metal pipelines on the creating thread, and what it built there. The wrapper points
+ * this thread's slot at its own probe for the call; anything that runs elsewhere (D3D12PsoAsync, a draw) finds no probe. */
+#define MAD_GPS_SLOW_MS 15
+struct mad_gps_probe { LONG64 conv, build; int tess, drawn; };   /* drawn: 1 built inline for pso-drawn-set, 2 queued to D3D12PsoAsync */
+static LONG g_gps_tls = -1;   /* a TLS index; -1 until allocated */
+static volatile LONG g_gps_slow; static volatile LONG64 g_gps_worst;
+static struct mad_gps_probe *mad_gps_probe_cur(void) {
+    LONG i = g_gps_tls;
+    return i < 0 ? NULL : (struct mad_gps_probe *)TlsGetValue((DWORD)i);
+}
+static void mad_gps_add_build(LONG64 ticks) {
+    struct mad_gps_probe *pr = mad_gps_probe_cur();
+    if (pr) pr->build += ticks;
+}
 static void mad_pso_time_report(const char *why) {
     LARGE_INTEGER f; double ms;
     QueryPerformanceFrequency(&f);
     ms = f.QuadPart ? 1000.0 / (double)f.QuadPart : 0.0;
     d3d12_log("[madeira-d3d12] pso time (%s): %ld graphics pipelines %.0f ms, %ld compute %.0f ms; inside them shader conversion+cache "
-              "%.0f ms, %ld new Metal libraries %.0f ms; %ld root signatures %.0f ms; %ld lazy pipelines built at first draw %.0f ms\n",
+              "%.0f ms, %ld new Metal libraries %.0f ms; %ld root signatures %.0f ms; %ld lazy pipelines built at first draw %.0f ms; "
+              "%ld graphics creations took over %d ms (worst %.0f ms)\n",
               why, g_pn_gfx, (double)g_pt_gfx * ms, g_pn_cs, (double)g_pt_cs * ms, (double)g_pt_conv * ms, g_pn_lib,
-              (double)g_pt_lib * ms, g_pn_rs, (double)g_pt_rs * ms, g_pn_realize, (double)g_pt_realize * ms);
+              (double)g_pt_lib * ms, g_pn_rs, (double)g_pt_rs * ms, g_pn_realize, (double)g_pt_realize * ms,
+              (long)g_gps_slow, MAD_GPS_SLOW_MS, (double)g_gps_worst * 1000.0 / (double)mad_tick_freq());
 }
 static LONG g_perf_ecl, g_perf_signals, g_perf_waits, g_perf_polls, g_perf_qwait_sleeps; static LONGLONG g_perf_wait_ticks, g_perf_sig_lat_ticks; static LONG g_perf_sig_lat_n;
 #define MAD_SKIP(e_) (mad_skip_at(__LINE__), (e_)->skipped++)
@@ -1342,6 +1363,7 @@ static int mad_rp_drop_dual_source(struct WMTRenderPipelineInfo *rp) {
  * refusal is logged here; err holds the second one's, or nothing when it worked. */
 static obj_handle_t mad_new_render_pipeline(obj_handle_t dev, struct WMTRenderPipelineInfo *rp, const struct WMTVertexDescriptorInfo *vd,
                                             obj_handle_t *err, const char *what) {
+    UINT64 t0 = mad_tick();   /* madeira-m5 0.1.746: counted in a CreateGraphicsPipelineState's split */
     obj_handle_t rps = vd ? MTLDevice_newRenderPipelineStateVD(dev, rp, vd, err) : MTLDevice_newRenderPipelineState(dev, rp, err);
     if (!rps && *err && mad_err_wants_dual_source(*err) && mad_rp_drop_dual_source(rp)) {
         static LONG said;
@@ -1352,6 +1374,7 @@ static obj_handle_t mad_new_render_pipeline(obj_handle_t dev, struct WMTRenderPi
             d3d12_log("[madeira-d3d12] dual-source blend dropped for pipeline (vs '%s'): its pixel shader writes no second output; %s\n",
                       what ? what : "", rps ? "built without the SRC1 factors" : "still refused");
     }
+    if (g_gps_tls >= 0) mad_gps_add_build((LONG64)(mad_tick() - t0));
     return rps;
 }
 static void mad_queue_revive(struct mad_device *d);
@@ -2460,7 +2483,7 @@ static HRESULT STDMETHODCALLTYPE list_Reset(ID3D12GraphicsCommandList *This,
     (void)pso;
     if (!l->closed) MAD_FAIL("list_Reset while recording", E_FAIL, l->type, 0);   /* reset while recording */
     if (!allocator) MAD_FAIL("list_Reset null allocator", E_INVALIDARG, l->type, 0);
-    if (l->inflight) mad_list_wait_idle(l);   /* ml1120: the submission worker still replays it */
+    if (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE)) mad_list_wait_idle(l);   /* ml1120: the submission worker still replays it (0.1.746: acquire, see mad_ecl_run_ex) */
     if (l->alloc != (struct mad_alloc *)allocator) {
         if (l->alloc) ID3D12CommandAllocator_Release((ID3D12CommandAllocator *)l->alloc);
         l->alloc = (struct mad_alloc *)allocator;
@@ -7873,6 +7896,7 @@ static int mad_lzlib_restore(struct mad_pso *p);   /* madeira-bcd pso-lazy-libs 
  * cache's switch-set directory (drawn.bin) and built at creation from the next session on. Defined with the shader cache (mad_pds_*). */
 static int g_pso_drawn_set = -1;
 static volatile LONG g_pds_loaded, g_pds_eager, g_pds_eager_failed, g_pds_lazy, g_pds_lazy_known, g_pds_saved, g_pds_dirty, g_pds_n, g_pds_added;
+static volatile LONG g_pds_async, g_pds_async_full;   /* madeira-m5 0.1.746: in the set, queued to D3D12PsoAsync at creation (or left lazy: queue full) */
 static void mad_pds_note(struct mad_pso *p);
 static void mad_pds_save(void);
 static void mad_scmeta_save(void);
@@ -13325,7 +13349,25 @@ static void mad_ecl_flush_if_lazy(struct mad_queue *q, UINT count, ID3D12Command
 
 /* ml1120: the replay itself; runs on the caller (async-submit = 0) or on the
  * queue's submission worker. */
+/* madeira-m5 0.1.746: PER-LIST RELEASE. The submission worker (mad_sub_worker) merges up to 64 lists of adjacent
+ * ExecuteCommandLists jobs into one replay (rp-carry), and each list's `inflight` used to drop only after the WHOLE merged replay:
+ * a game thread resetting the batch's first list waited for every list submitted after it (Elden Ring: "list Reset waits" 6.89
+ * ms/frame). With rel_inflight the replay drops each list's count as soon as that list is done with: after its own replay (and the
+ * 48-list commit that may follow it), or at once when it is refused. Nothing the replay still does reads a finished list's
+ * storage: what rp-carry / cs-carry hand to the next list is copied into the carry (struct mad_rp_carry), encode-batch copies every
+ * payload it queues (mad_eb_push), and exec_rp_dead / mad_rp_list_at / mad_rp_next only look at the lists AFTER the one replaying.
+ * The release is InterlockedDecrement (a full barrier), and list_Reset reads the count with acquire, so every read the worker made
+ * of the list happens before the game rewrites it. The references (list_Release) still drop after the whole replay. A list
+ * submitted twice in one batch is counted twice and released once per replay. 0 = the caller releases (no worker). */
+static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight);
 static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists) {
+    mad_ecl_run_ex(This, count, lists, 0);
+}
+static void mad_ecl_release_list(ID3D12CommandList *const *lists, UINT i, int rel_inflight) {
+    struct mad_list *l = (struct mad_list *)lists[i];
+    if (rel_inflight && l) InterlockedDecrement(&l->inflight);
+}
+static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight) {
     /* ml1021: hold the queue for the WHOLE replay. A concurrent Present ->
      * flush_all must not commit the buffer we are still encoding into. */
     struct mad_queue *ml1021_q = (struct mad_queue *)This;
@@ -13349,6 +13391,9 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
     struct mad_rp_carry rp_k; const struct mad_list *rp_want = NULL;   /* madeira-bcd rp-carry */
     UINT nrun = 0;   /* madeira-m5 0.1.717 [perf]: lists replayed by this call */
     if (g_sd_state < 0) mad_sync_diag_load();   /* madeira-bcd: sync diagnostics, read once */
+    /* madeira-m5 0.1.746: each list released as soon as it is done with (see mad_ecl_run_ex); frame captures and sync diagnostics
+     * keep the whole-batch release (released at the end of this function) */
+    const int rel_each = rel_inflight && !g_capture_on && g_sd_state <= 0;
     if (q) q->ecl_first_list = 1;   /* madeira-m5 0.1.717: the next list replayed begins this ExecuteCommandLists call (mad_exec_list, f7-list-start = 0) */
     memset(&rp_k, 0, sizeof rp_k); q->rp_carry = &rp_k; q->rp_next = NULL; q->rp_lists = lists; q->rp_nlists = count;
     for (UINT i = 0; i < count; i++) {
@@ -13356,6 +13401,7 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
         if (l && !l->closed) {
             d3d12_log("[madeira-d3d12] ExecuteCommandLists: list %u is still recording\n", i);
             q->rejected++;
+            mad_ecl_release_list(lists, i, rel_each);   /* madeira-m5 0.1.746: refused, so done with */
             continue;
         }
         if (l && l->alloc && l->recorded_generation != l->alloc->generation) {
@@ -13363,6 +13409,7 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
                       "allocator generation %ld but the allocator is now at %ld\n",
                       i, (long)l->recorded_generation, (long)l->alloc->generation);
             q->rejected++;
+            mad_ecl_release_list(lists, i, rel_each);   /* madeira-m5 0.1.746 */
             continue;
         }
         if (!q->open_cb) {
@@ -13370,7 +13417,7 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
                 MTLResidencySet_commit(q->device->resset);
             mad_queue_revive(q->device);   /* ml1067 */
             q->open_cb = mad_batch_cb(q->device->mtl_queue);   /* madeira-bcd: encoder execution status */
-            if (!q->open_cb) { d3d12_log("[madeira-d3d12] no command buffer\n"); q->rejected++; continue; }
+            if (!q->open_cb) { d3d12_log("[madeira-d3d12] no command buffer\n"); q->rejected++; mad_ecl_release_list(lists, i, rel_each); continue; }
             /* commandBuffer returns an AUTORELEASED object locally and an interned
              * one remotely; holding it across calls means taking our own reference. */
             NSObject_retain(q->open_cb);
@@ -13396,6 +13443,7 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
             mad_queue_flush(q);   /* bound the batch */
             if (rs) mad_rs_step(RS_FLUSH, &rs_t);
         }
+        mad_ecl_release_list(lists, i, rel_each);   /* madeira-m5 0.1.746: replayed; nothing below reads it */
     }
     mad_cs_close(q);
     mad_rp_close(q); q->rp_carry = NULL; q->rp_next = NULL; q->rp_lists = NULL; q->rp_nlists = 0;   /* madeira-bcd rp-carry: never past the call */
@@ -13445,6 +13493,8 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList 
      * before the frame's captures can exceed the memory budget */
     if (g_capture_on && ml1021_q && g_cap_bytes >= (48ull << 20)) mad_capture_drain(ml1021_q->device, g_capture_frame, 0);
     if (ml1049_pool) NSObject_release(ml1049_pool);
+    if (rel_inflight && !rel_each)   /* madeira-m5 0.1.746: captures / sync diagnostics: the whole batch at the end, as before */
+        for (UINT i = 0; i < count; i++) mad_ecl_release_list(lists, i, 1);
 }
 enum { MAD_SUB_ECL = 1, MAD_SUB_SIGNAL, MAD_SUB_WAIT, MAD_SUB_PRESENT };
 struct mad_swapchain;
@@ -13676,9 +13726,11 @@ static void mad_perf_present(void) {
                 LONGLONG pt = pq ? InterlockedExchange64(&pq->perf_worker_ticks, 0) : 0;
                 LONG pj = pq ? InterlockedExchange(&pq->perf_jobs, 0) : 0;
                 double np = g_perf_presents ? (double)g_perf_presents : 1.0, ms = 1000.0 / (double)mad_tick_freq() / np;   /* 0.1.718: every field below is in mad_tick units */
-                d3d12_log("[perf] ml1120 async per frame: worker busy %.2f ms (%.1f jobs; the present queue's worker alone %.2f ms, %.1f jobs), Present drain %.2f ms, list Reset waits %.2f ms (%.1f), queue-Wait jobs blocked %.2f ms\n",
+                d3d12_log("[perf] ml1120 async per frame: worker busy %.2f ms (%.1f jobs; the present queue's worker alone %.2f ms, %.1f jobs), Present drain %.2f ms, list Reset waits %.2f ms (%.1f; "
+                          "0.1.746: %.2f reached Sleep(1); then committing the list's still-open batch %.2f ms (%.1f)), queue-Wait jobs blocked %.2f ms\n",
                           (double)g_perf_worker_ticks * ms, (double)g_perf_jobs / np, (double)pt * ms, (double)pj / np,
                           (double)g_perf_drain_ticks * ms, (double)g_perf_resetwait_ticks * ms, (double)g_perf_resetwaits / np,
+                          (double)g_perf_reset_slept / np, (double)g_perf_rewind_ticks * ms, (double)g_perf_rewinds / np,
                           (double)g_perf_waitjob_ticks * ms);
                 {   /* madeira-m5 0.1.716 P4b: the ml1128 per-kind split (mad_xp), as the delta since the last line. The unix
                      * sampler ([xp], MADEIRA_PROBES) reads the live cumulative counters, so nothing here writes them. */
@@ -13731,6 +13783,7 @@ static void mad_perf_present(void) {
                           el / np, er / np, er ? (double)el / er : 0.0, cl / np, cc / np, cc ? (double)cl / cc : 0.0);
             }
             g_perf_worker_ticks = g_perf_drain_ticks = g_perf_resetwait_ticks = g_perf_waitjob_ticks = 0; g_perf_jobs = g_perf_resetwaits = 0;
+            g_perf_rewind_ticks = 0; g_perf_rewinds = g_perf_reset_slept = 0;   /* madeira-m5 0.1.746 */
             d3d12_log("[perf] ml1116 encoders per frame: fence waits %.1f, fence updates %.1f, barriers %.1f (fence-chain %d)\n",
                       g_perf_presents ? (double)(cw - lw) / g_perf_presents : 0.0, g_perf_presents ? (double)(cu - lu) / g_perf_presents : 0.0,
                       g_perf_presents ? (double)(cb - lb) / g_perf_presents : 0.0, g_fence_chain);
@@ -13886,9 +13939,15 @@ static void mad_perf_present(void) {
             }
         }
         if (g_pso_drawn_set > 0)   /* madeira-m5 0.1.719 pso-drawn-set (cumulative) */
-            d3d12_log("[perf] pso-drawn-set: %ld keys loaded, %ld pipelines built eagerly at creation (%ld failed and stayed lazy), %ld still built at their first draw "
+            d3d12_log("[perf] pso-drawn-set: %ld keys loaded, %ld pipelines built eagerly at creation (%ld failed and stayed lazy), %ld queued to D3D12PsoAsync at "
+                      "creation (%ld left to their first draw: queue full), %ld still built at their first draw "
                       "(%ld of them already in the set), %ld keys now (%ld added this session), saved %ld times\n",
-                      (long)g_pds_loaded, (long)g_pds_eager, (long)g_pds_eager_failed, (long)g_pds_lazy, (long)g_pds_lazy_known, (long)g_pds_n, (long)g_pds_added, (long)g_pds_saved);
+                      (long)g_pds_loaded, (long)g_pds_eager, (long)g_pds_eager_failed, (long)g_pds_async, (long)g_pds_async_full, (long)g_pds_lazy,
+                      (long)g_pds_lazy_known, (long)g_pds_n, (long)g_pds_added, (long)g_pds_saved);
+        if (g_pso_async > 0)   /* madeira-m5 0.1.746: pso-async in every report (the worker's own line is throttled to its 1st and every 250th build) */
+            d3d12_log("[perf] pso-async (cumulative): %ld pipelines built off the render thread (%ld failed, %ld waiting, %ld built at the draw with the queue full); "
+                      "%ld draws skipped while their pipeline was being built\n", (long)g_pa_built, (long)g_pa_failed,
+                      (long)(g_pa_queued - g_pa_built - g_pa_failed), (long)g_pa_inline, (long)g_pa_skips);
         if (g_perf_presents) {   /* madeira-m5 cb-coalesce, and 0.1.716 P4c: every commit by its cause (with cb-coalesce off too, for the A/B) */
             double np = (double)g_perf_presents;
             LONG w[MAD_FLUSH_N], tot = InterlockedExchange(&g_flush_total, 0), tagged = 0, other; unsigned k;
@@ -14144,7 +14203,12 @@ static void mad_list_rings_rewind(struct mad_list *l) {
     struct mad_queue *q = l->ring_q;
     l->ring_used = 0;
     if (!q || !l->nrings || !q->device || !q->device->gpu_event) return;   /* never replayed, or no GPU timeline */
-    if (l->ring_batch > __atomic_load_n(&q->batches, __ATOMIC_ACQUIRE)) mad_queue_flush(q);   /* its batch is still open: commit it so it HAS a serial */
+    if (l->ring_batch > __atomic_load_n(&q->batches, __ATOMIC_ACQUIRE)) {   /* its batch is still open: commit it so it HAS a serial */
+        UINT64 t0 = mad_tick();   /* madeira-m5 0.1.746: counted (g_perf_rewind_ticks) */
+        mad_queue_flush(q);
+        InterlockedExchangeAdd64(&g_perf_rewind_ticks, (LONG64)(mad_tick() - t0));
+        InterlockedIncrement(&g_perf_rewinds);
+    }
     {
         /* madeira-bcd: an acquire load, so batch_serial is read after the count it
          * goes with (another thread's flush stores the serial, then the count). */
@@ -14907,13 +14971,13 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
             /* madeira-m5 0.1.717 typed-view-shadow: refreshed HERE, on the worker, after every Wait job queued before this
              * one has resolved (the FIFO), right before the replay. 0.1.728: COPY queues never bind shader views. */
             if (q->type != D3D12_COMMAND_LIST_TYPE_COPY) mad_tvs_refresh();
+            /* madeira-m5 0.1.746: the replay drops each list's inflight as soon as it is done with that list (mad_ecl_run_ex);
+             * the references drop here, after the whole replay */
             if (!j->next) {
                 q->ecl_boundary_mask = 0;
-                mad_ecl_run((ID3D12CommandQueue *)q, j->count, (ID3D12CommandList *const *)j->lists);
-                for (i = 0; i < j->count; i++) {
-                    InterlockedDecrement(&j->lists[i]->inflight);
+                mad_ecl_run_ex((ID3D12CommandQueue *)q, j->count, (ID3D12CommandList *const *)j->lists, 1);
+                for (i = 0; i < j->count; i++)
                     list_Release((ID3D12GraphicsCommandList *)j->lists[i]);
-                }
             } else {
                 struct mad_list *merged[64];
                 struct mad_subjob *cur;
@@ -14924,12 +14988,10 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
                     for (i = 0; i < cur->count && m < 64; i++) merged[m++] = cur->lists[i];
                 }
                 q->ecl_boundary_mask = bmask;
-                mad_ecl_run((ID3D12CommandQueue *)q, m, (ID3D12CommandList *const *)merged);
+                mad_ecl_run_ex((ID3D12CommandQueue *)q, m, (ID3D12CommandList *const *)merged, 1);
                 q->ecl_boundary_mask = 0;
-                for (i = 0; i < m; i++) {
-                    InterlockedDecrement(&merged[i]->inflight);
+                for (i = 0; i < m; i++)
                     list_Release((ID3D12GraphicsCommandList *)merged[i]);
-                }
             }
             break;
         }
@@ -15057,13 +15119,20 @@ static void mad_present_throttle(struct mad_queue *q) {
     InterlockedExchangeAdd64(&g_xp.t_thr, (LONG64)(t1 - t0));   /* ml1128 */
     InterlockedExchangeAdd64(&g_perf_drain_ticks, (LONG64)(t1 - t0));
 }
+/* madeira-m5 0.1.746: the count is read with acquire (the worker's reads of the list happen before the game rewrites it), and the
+ * yield phase is bounded by time, not by a count: 4096 Sleep(0)s lasted anywhere from ~1 to many ms depending on what else was
+ * runnable, so whether a wait reached Sleep(1) (and its overshoot of up to a scheduler tick) depended on load. With per-list release
+ * (mad_ecl_run_ex) a wait lasts about one list's replay; it now yields for up to 4 ms before it sleeps, and the waits that still
+ * reach Sleep(1) are counted (g_perf_reset_slept, the ml1120 line). */
 static void mad_list_wait_idle(struct mad_list *l) {
-    UINT64 t0 = mad_tick(), t1; unsigned spins = 0;   /* madeira-m5 0.1.718: mad_tick units, as every [perf] ml1120 field */
-    while (l->inflight) {
+    UINT64 t0 = mad_tick(), t1, yield_end = t0 + mad_tick_freq() / 250; unsigned spins = 0;   /* madeira-m5 0.1.718: mad_tick units, as every [perf] ml1120 field */
+    int slept = 0;
+    while (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE)) {
         if (++spins < 256) YieldProcessor();
-        else if (spins < 4096) Sleep(0);
-        else Sleep(1);
+        else if (mad_tick() < yield_end) Sleep(0);
+        else { Sleep(1); slept = 1; }
     }
+    if (slept) InterlockedIncrement(&g_perf_reset_slept);
     t1 = mad_tick();
     InterlockedExchangeAdd64(&g_perf_resetwait_ticks, (LONG64)(t1 - t0));
     InterlockedIncrement(&g_perf_resetwaits);
@@ -22094,8 +22163,10 @@ static void mad_failmemo_add(const UINT64 key[2], const struct madeira_ir_conver
 static void mad_ir_convert_cached_impl(struct madeira_ir_convert_args *a);
 static void mad_ir_convert_cached(struct madeira_ir_convert_args *a) {   /* madeira-bcd: timed */
     LONG64 t0 = mad_qpc();
+    UINT64 k0 = mad_tick();   /* madeira-m5 0.1.746: this creation's own conversion time (mad_gps_probe) */
     mad_ir_convert_cached_impl(a);
     InterlockedExchangeAdd64(&g_pt_conv, mad_qpc() - t0);
+    if (g_gps_tls >= 0) { struct mad_gps_probe *pr = mad_gps_probe_cur(); if (pr) pr->conv += (LONG64)(mad_tick() - k0); }
 }
 static void mad_ir_convert_cached_impl(struct madeira_ir_convert_args *a) {
     UINT64 key[2]; int fresh = 0;
@@ -24074,10 +24145,38 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
 static HRESULT STDMETHODCALLTYPE device_CreateGraphicsPipelineState(ID3D12Device *This,
         const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out) {   /* madeira-bcd: timed */
     LONG64 t0 = mad_qpc();
-    HRESULT hr = device_CreateGraphicsPipelineState_impl(This, desc, riid, out);
+    UINT64 k0 = mad_tick();
+    struct mad_gps_probe pr;   /* madeira-m5 0.1.746: this call's split (conversion, Metal builds) */
+    LONG slot = g_gps_tls;
+    HRESULT hr;
     LONG n;
+    memset(&pr, 0, sizeof pr);
+    if (slot < 0) {
+        DWORD k = TlsAlloc();
+        if (k != TLS_OUT_OF_INDEXES) {
+            slot = InterlockedCompareExchange(&g_gps_tls, (LONG)k, -1);
+            if (slot >= 0) TlsFree(k); else slot = (LONG)k;
+        }
+    }
+    if (slot >= 0) TlsSetValue((DWORD)slot, &pr);
+    hr = device_CreateGraphicsPipelineState_impl(This, desc, riid, out);
+    if (slot >= 0) TlsSetValue((DWORD)slot, NULL);
     InterlockedExchangeAdd64(&g_pt_gfx, mad_qpc() - t0);
     n = InterlockedIncrement(&g_pn_gfx);
+    {
+        LONG64 dt = (LONG64)(mad_tick() - k0), worst;
+        double tf = (double)mad_tick_freq();
+        if (dt * 1000 >= (LONG64)MAD_GPS_SLOW_MS * (LONG64)tf) {
+            LONG s = InterlockedIncrement(&g_gps_slow);
+            do worst = g_gps_worst; while (worst < dt && InterlockedCompareExchange64(&g_gps_worst, dt, worst) != worst);
+            if (s <= 32 || !(s % 100))
+                d3d12_log("[madeira-d3d12] slow CreateGraphicsPipelineState #%ld: tid %04lx %.1f ms (conversion %.1f ms, Metal build %.1f ms%s%s%s)\n",
+                          (long)s, (unsigned long)GetCurrentThreadId(), 1000.0 * dt / tf, 1000.0 * pr.conv / tf, 1000.0 * pr.build / tf,
+                          pr.tess ? ", tessellation/geometry built at creation" : "",
+                          pr.drawn == 1 ? ", pso-drawn-set built inline" : pr.drawn == 2 ? ", pso-drawn-set queued" : "",
+                          FAILED(hr) ? ", failed" : "");
+        }
+    }
     if ((n % 2000) == 0) mad_pso_time_report("every 2000 graphics pipelines");
     return hr;
 }
@@ -24096,6 +24195,8 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
     struct mad_lzkey lzv, lzp;   /* madeira-bcd pso-lazy-libs */
     int lz_on;
     UINT64 dk_vs[2] = { 0, 0 }, dk_ps[2] = { 0, 0 }; int ds_on;   /* madeira-m5 0.1.719 pso-drawn-set: the stages' shader-cache keys */
+    int ds_hit = 0, ds_async = 0;   /* madeira-m5 0.1.746: in the drawn set; and built by D3D12PsoAsync instead of here */
+    struct mad_gps_probe *gps = mad_gps_probe_cur();   /* madeira-m5 0.1.746: the slow-creation line's split (NULL: not counted) */
     HRESULT hr;
     if (!desc || !out) return E_INVALIDARG;
     if (!desc->VS.pShaderBytecode) { d3d12_log("[madeira-d3d12] pipeline has no vertex shader\n"); return E_INVALIDARG; }
@@ -24482,7 +24583,15 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             ge.max_tessellation_factor = p->dt.max_factor; ge.tessellation = 1;
             ge.gs_max_input_primitives = p->dt.mesh_prims;
         }
-        p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);
+        /* madeira-m5 0.1.746: geometry-emulation and DXIL tessellation pipelines stay built HERE, at creation. They have no lazy
+         * descriptor to build from later (mad_pso_realize builds plain render pipelines only), and whether Metal takes one
+         * decides at once whether this pipeline gets a plain vertex pipeline below (gs_emu = 0) or a placeholder; deferring it
+         * would change what the game's draws bind. Their cost is in the slow-creation line ("tessellation/geometry"). */
+        {
+            UINT64 b0 = mad_tick();
+            p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);
+            if (gps) { gps->build += (LONG64)(mad_tick() - b0); gps->tess = 1; }
+        }
         if (err) mad_log_nserror("geometry-emulation pipeline", err);
         { static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] geometry pipeline %s: vs '%s' gs '%s' ps '%s' (vertex %u B, %u prims/tg, %u targets)\n",
                                                         p->rps ? "created" : "FAILED", ge.vertex_function, ge.geometry_function, ge.fragment_function,
@@ -24504,6 +24613,16 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             /* madeira-bcd: descriptors kept, built by mad_pso_realize */
             p->lazy = 1; p->rp = rp; p->has_vd = has_vd; if (has_vd) p->vd = vd;
             p->device_handle = d->mtl_device;
+            /* madeira-m5 0.1.746: whether the drawn set holds it, decided before anything below. The key leaves the function handles
+             * out, so it is the same before and after the libraries are let go. With pso-async the build goes to D3D12PsoAsync
+             * (queued at the end of this function, once the pipeline is complete) instead of running on this thread: Elden Ring
+             * built 456 such pipelines inline at creation, inside the windows of its 1.4 / 12 fps hitches. The libraries are
+             * then let go as for any lazy pipeline (no cache read here), and the worker reads them back before it builds. */
+            if (ds_on) {
+                mad_pso_drawn_key(p, dk_vs, dk_ps, &rp, has_vd ? &vd : NULL);
+                ds_hit = mad_pds_has(p->drawn_key);
+                ds_async = ds_hit && mad_pso_async_on();
+            }
             /* madeira-m5 0.1.733/0.1.734 pso-lazy-libs = 2: clear deferred sentinel handles before any Metal call
              * AND keep local `rp` in sync so the has_vd path below can never overwrite p->rp with sentinel (1). */
             if (p->vs_fn == (obj_handle_t)1 || p->ps_fn == (obj_handle_t)1) {
@@ -24533,21 +24652,22 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                     p->rp.fragment_function = rp.fragment_function = p->ps_fn;
                 }
             }
-            if (ds_on) {   /* madeira-m5 0.1.719 pso-drawn-set: a pipeline an earlier session drew is built now, on the creating (AsyncPsoQueue) thread */
-                mad_pso_drawn_key(p, dk_vs, dk_ps, &rp, has_vd ? &vd : NULL);
-                if (mad_pds_has(p->drawn_key)) {
-                    obj_handle_t err = 0, built = 0;
-                    if (!p->lz || mad_lzlib_restore(p)) {
-                        rp.vertex_function = p->rp.vertex_function;
-                        rp.fragment_function = p->rp.fragment_function;
-                        built = mad_new_render_pipeline(d->mtl_device, &p->rp, p->has_vd ? &p->vd : NULL, &err, p->vs_name);
-                    }
-                    if (err) mad_log_nserror(p->vs_name, err);
-                    if (built) { p->rps = built; p->lazy = 0; p->drawn_noted = 1; InterlockedIncrement(&g_pds_eager); }   /* the libraries stay (lz drops only a lazy pipeline's) */
-                    else InterlockedIncrement(&g_pds_eager_failed);   /* stays lazy: its first draw tries again and counts it, as for any lazy pipeline */
+            if (ds_async) {   /* madeira-m5 0.1.746: queued at the end of this function */
+                p->drawn_noted = 1;   /* built for the set, not for a draw: mad_pds_note leaves it out of "still built at their first draw" */
+                if (gps) gps->drawn = 2;
+            } else if (ds_hit) {   /* madeira-m5 0.1.719 pso-drawn-set: a pipeline an earlier session drew is built now, on the creating (AsyncPsoQueue) thread */
+                obj_handle_t err = 0, built = 0;
+                if (gps) gps->drawn = 1;
+                if (!p->lz || mad_lzlib_restore(p)) {
+                    rp.vertex_function = p->rp.vertex_function;
+                    rp.fragment_function = p->rp.fragment_function;
+                    built = mad_new_render_pipeline(d->mtl_device, &p->rp, p->has_vd ? &p->vd : NULL, &err, p->vs_name);
                 }
+                if (err) mad_log_nserror(p->vs_name, err);
+                if (built) { p->rps = built; p->lazy = 0; p->drawn_noted = 1; InterlockedIncrement(&g_pds_eager); }   /* the libraries stay (lz drops only a lazy pipeline's) */
+                else InterlockedIncrement(&g_pds_eager_failed);   /* stays lazy: its first draw tries again and counts it, as for any lazy pipeline */
             }
-            if (p->lazy && !p->lz) mad_pso_warm(p->device_handle, &p->rp, p->has_vd ? &p->vd : NULL, p->has_vd ? 1 : 0);   /* pso-warm */
+            if (p->lazy && !p->lz && !ds_async) mad_pso_warm(p->device_handle, &p->rp, p->has_vd ? &p->vd : NULL, p->has_vd ? 1 : 0);   /* pso-warm (0.1.746: not for one D3D12PsoAsync builds anyway) */
         } else {
             obj_handle_t err = 0;
             p->rps = mad_new_render_pipeline(d->mtl_device, &rp, has_vd ? &vd : NULL, &err, p->vs_name);   /* M010 */
@@ -24558,18 +24678,24 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
      * path has no tessellation emulation of its own yet). */
     if (p->has_tess && desc->HS.pShaderBytecode && desc->DS.pShaderBytecode && !desc->GS.pShaderBytecode &&
         p->backend == MADEIRA_IR_BACKEND_AIRCONV)
+    {
+        UINT64 b0 = mad_tick(); LONG64 c0 = gps ? gps->conv : 0;   /* madeira-m5 0.1.746: the slow-creation split (conversion counts itself) */
         mad_tess_build(d, rs, p, desc, &rp);
+        if (gps) { gps->build += (LONG64)(mad_tick() - b0) - (gps->conv - c0); gps->tess = 1; }
+    }
     /* ml1147: DXBC geometry shader -> object/mesh pipeline; the plain pipeline
      * above stays as the fallback for draws the mesh variants cannot take. */
     if (!p->tess && desc->GS.pShaderBytecode && desc->GS.BytecodeLength && !desc->HS.pShaderBytecode &&
         p->backend == MADEIRA_IR_BACKEND_AIRCONV && mad_bc_is_dxbc(desc->GS.pShaderBytecode, desc->GS.BytecodeLength))
     {
+        UINT64 b0 = mad_tick(); LONG64 c0 = gps ? gps->conv : 0;   /* madeira-m5 0.1.746 */
         mad_gsx_build(d, rs, p, desc, &rp, 0);
         /* ml1147b: UE's volume rasterizer draws each slice as a 4-vertex TRIANGLE
          * STRIP (ph-valley04: all 8 WriteToSlice draws were topology 5), and
          * the object/mesh functions are specialised on strip vs list. */
         if (desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE || desc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
             mad_gsx_build(d, rs, p, desc, &rp, 1);
+        if (gps) { gps->build += (LONG64)(mad_tick() - b0) - (gps->conv - c0); gps->tess = 1; }
     }
     if (!p->rps && !p->tess && !p->tess_strip && desc->GS.pShaderBytecode && desc->GS.BytecodeLength) {
         /* ml1138: a geometry-shader pipeline we cannot build becomes a PLACEHOLDER
@@ -24639,8 +24765,17 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
     }
     /* madeira-bcd pso-lazy-libs: built at its first draw, so its libraries can go
      * until then (pso-warm, above, holds its own references to the functions) */
-    if (lz_on && p->lazy && !p->rps && !p->lz && mad_lzlib_can_drop(p, &lzv, &lzp)) mad_lzlib_drop(p, &lzv, &lzp);
+    /* (0.1.746: not one queued for D3D12PsoAsync, whose libraries are in hand: the worker builds with them, no read-back) */
+    if (lz_on && p->lazy && !p->rps && !p->lz && !ds_async && mad_lzlib_can_drop(p, &lzv, &lzp)) mad_lzlib_drop(p, &lzv, &lzp);
     hr = pso_QI((ID3D12PipelineState *)p, riid, out);
+    /* madeira-m5 0.1.746 pso-drawn-set + pso-async: the pipeline is complete (descriptors, vertex layout, var_lock, libraries
+     * let go or kept), so the worker's mad_pso_realize can run from here on. FIFO behind earlier prebuilds; a draw that needs it
+     * first promotes it and is skipped until it is built (mad_pso_async_queue(p, 1)), as for any lazy pipeline. With the queue
+     * full it stays lazy and its first draw builds it. */
+    if (ds_async && SUCCEEDED(hr)) {
+        if (mad_pso_async_queue(p, 0)) InterlockedIncrement(&g_pds_async);
+        else InterlockedIncrement(&g_pds_async_full);
+    }
     pso_Release((ID3D12PipelineState *)p);
     return hr;
 }
@@ -27577,6 +27712,23 @@ __declspec(dllexport) int WINAPI MadeiraD3D12_MTLFXTemporalDispatch(const struct
     return 1;
 }
 
+/* madeira-m5 0.1.746 (bcd.cfg ir-warm, default 1): Apple's shader converter loads, and the DXIL cache indexes its directory, on a
+ * thread of the conversion service from device creation on (MADEIRA_IR_REQ_WARM) instead of on the game thread whose pipeline is the
+ * first to need them. Elden Ring met both 70 s into a session: the dlopen plus a readdir + stat of 20,472 cache entries, inside a
+ * window the game ran at 1.4 fps. The service returns at once; a conversion that arrives before the warm-up is done waits for it in the service's
+ * pthread_once as it always did. 0 = loaded by the first conversion, as before. */
+static void mad_ir_warm(void) {
+    static volatile LONG sent;
+    struct madeira_ir_convert_args a;
+    if (InterlockedExchange(&sent, 1)) return;
+    if (!mad_cfg_int_pe("ir-warm", 1)) { d3d12_log("[madeira-d3d12] ir-warm = 0: the shader converter loads at the first conversion\n"); return; }
+    memset(&a, 0, sizeof a);
+    a.root_flags = MADEIRA_IR_REQ_WARM;
+    MadeiraIRConvert(&a);   /* the service itself, never mad_ir_convert_cached: there is nothing to key or cache */
+    d3d12_log("[madeira-d3d12] ir-warm: shader converter and DXIL cache %s\n",
+              a.ret_status == MADEIRA_IR_OK && a.ret_note[0] ? a.ret_note : "warm-up not taken by this service");
+}
+
 __declspec(dllexport) HRESULT WINAPI MadeiraD3D12CreateDevice(IUnknown *adapter,
         D3D_FEATURE_LEVEL min_feature_level, REFIID riid, void **device) {
     (void)adapter;
@@ -27699,6 +27851,7 @@ __declspec(dllexport) HRESULT WINAPI MadeiraD3D12CreateDevice(IUnknown *adapter,
     HRESULT hr = device_QI((ID3D12Device *)d, riid, device);
     device_Release((ID3D12Device *)d);
     if (SUCCEEDED(hr)) d3d12_log("[madeira-d3d12] device created: %s\n", MadeiraD3D12GetBuildMarker());
+    if (SUCCEEDED(hr)) mad_ir_warm();   /* madeira-m5 0.1.746 */
     return hr;
 }
 

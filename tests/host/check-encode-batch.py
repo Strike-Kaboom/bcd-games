@@ -83,7 +83,7 @@ check("no encoder call or release outside the wrappers (a new one must flush fir
       not (direct - {"MTLRenderCommandEncoder_encodeCommands", "MTLComputeCommandEncoder_encodeCommands",
                      "MTLBlitCommandEncoder_encodeCommands", "MTLCommandEncoder_endEncoding", "MTLCommandEncoder_setLabel",
                      "NSObject_release"}) and src.index(end_marker) < src.index("NSObject_release(smp)"))
-run = src[src.index("static void mad_ecl_run(ID3D12CommandQueue *This"):]
+run = src[src.index("static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight) {"):]   # 0.1.746: the replay body
 run = run[:run.index("\n}\n")]
 check("mad_ecl_run begins the batch before the queue lock and finishes it before letting go",
       run.index("struct mad_eb *eb = mad_es_begin();") < run.index("EnterCriticalSection(&ml1021_q->submit_lock)")

@@ -82,6 +82,9 @@ static void EnterCriticalSection(CRITICAL_SECTION *c) { (void)c; }
 static void LeaveCriticalSection(CRITICAL_SECTION *c) { (void)c; }
 static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static LONG InterlockedDecrement(volatile LONG *p) { return --*p; }
+static LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p += v; return o; }
+static UINT64 mad_tick(void) { return 0; }   /* 0.1.746: the rewind times its commit */
+static LONG64 g_perf_rewind_ticks; static LONG g_perf_rewinds;
 #define MAD_ARG_RING_BYTES (64u * 1024u)
 ''' + slot_bytes + r'''
 enum { WMTResourceStorageModeShared = 0 };

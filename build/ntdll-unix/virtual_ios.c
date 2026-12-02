@@ -4416,6 +4416,95 @@ static unsigned ios_tail_carves_retire_owner( struct ios_tail_carve *carves, uns
     return retired;
 }
 
+/* pool-carve-map-test:begin (tests/host/check-hitch-01746.py compiles this region) */
+/* madeira-m5 0.1.746: what the code-buffer carves add up to, for the carve map below. Elden Ring rotates FEX's shared code buffer
+ * between two 64 MB carves (callret-gen 2 -> 4 in 90 s, each rotation a 3-18 fps dip), and a 128 MB ask is refused by the budget
+ * cap (16 MB there). Whether a 128 MB buffer can come out of the existing pool without new VA -- counting the caller's own live
+ * buffer, which FEX frees right after the next one is live, or a run of adjacent free carves -- depends on the carves' layout, which
+ * no log showed. `order` gets the carve indices sorted by offset (n <= IOS_TAIL_CARVE_MAX). */
+struct ios_carve_map_sum
+{
+    unsigned n_live, n_free;
+    size_t live, live_own, free_bytes, free_ready, run_free;   /* run_free: the largest run of adjacent free carves */
+};
+static void ios_tail_carve_map_sum( const struct ios_tail_carve *c, unsigned n, const void *peb, time_t now,
+                                    unsigned short *order, struct ios_carve_map_sum *s )
+{
+    unsigned i, k;
+    size_t run = 0, run_end = 0;
+
+    memset( s, 0, sizeof *s );
+    for (i = 0; i < n; i++)
+    {
+        for (k = i; k > 0 && c[order[k - 1]].off > c[i].off; k--) order[k] = order[k - 1];
+        order[k] = (unsigned short)i;
+    }
+    for (i = 0; i < n; i++)
+    {
+        const struct ios_tail_carve *e = &c[order[i]];
+
+        if (!e->free)
+        {
+            s->n_live++;
+            s->live += e->size;
+            if (peb && e->peb == peb) s->live_own += e->size;
+            run = 0;
+            continue;
+        }
+        s->n_free++;
+        s->free_bytes += e->size;
+        if (ios_tail_carve_ready( e, now )) s->free_ready += e->size;
+        run = (run && run_end == e->off) ? run + e->size : e->size;
+        run_end = e->off + e->size;
+        if (run > s->run_free) s->run_free = run;
+    }
+}
+/* 1 when the budget cap plus the caller's own live buffers cover `ask` (the "retire credit" a rotation would get). */
+static int ios_carve_map_credit_covers( size_t budget_cap, size_t live_own, size_t ask )
+{
+    return budget_cap >= ask || live_own >= ask - budget_cap;
+}
+/* pool-carve-map-test:end */
+
+/* madeira-m5 0.1.746: the carve map at the first 8 code-buffer asks of 64 MB or more (refused by the budget cap, or granted), so the
+ * next playtest shows the layout a 128 MB foreground buffer would have to come from. Log only; nothing is allocated or moved. */
+static void ios_tail_carve_map_dump( const char *what, size_t ask, size_t budget_cap, void *peb )
+{
+    static int dumps;
+    static unsigned short order[IOS_TAIL_CARVE_MAX];   /* under ios_tail_carve_lock */
+    struct ios_carve_map_sum s;
+    time_t now = time( NULL );
+    char line[480];
+    unsigned i;
+    int o = 0;
+
+    if (ask < 0x4000000 || __atomic_add_fetch( &dumps, 1, __ATOMIC_RELAXED ) > 8) return;
+    pthread_mutex_lock( &ios_tail_carve_lock );
+    ios_tail_carve_map_sum( ios_tail_carves, ios_tail_carve_n, peb, now, order, &s );
+    dprintf( 2, "[jit-pool] carve map (%s 0x%lx, budget cap 0x%lx): pool 0x%lx, head 0x%lx, tail_resv 0x%lx, region C 0x%lx of 0x%lx; "
+                "%u live 0x%lx (this process 0x%lx), %u free 0x%lx (ready 0x%lx, largest adjacent run 0x%lx); the budget plus this "
+                "process's live buffers %s the ask (madeira-m5 0.1.746)\n",
+             what, (unsigned long)ask, (unsigned long)budget_cap, (unsigned long)ios_jit_pool_size_global,
+             (unsigned long)jit_pool_offset, (unsigned long)ios_jit_tail_reserved, (unsigned long)ios_jit_low_reserved,
+             (unsigned long)ios_jit_low_size_global, s.n_live, (unsigned long)s.live, (unsigned long)s.live_own, s.n_free,
+             (unsigned long)s.free_bytes, (unsigned long)s.free_ready, (unsigned long)s.run_free,
+             ios_carve_map_credit_covers( budget_cap, s.live_own, ask ) ? "cover" : "do NOT cover" );
+    for (i = 0; i < ios_tail_carve_n; i++)
+    {
+        const struct ios_tail_carve *e = &ios_tail_carves[order[i]];
+
+        o += snprintf( line + o, sizeof line - o, " %lx+%lx:%s%s%s%s", (unsigned long)e->off, (unsigned long)e->size,
+                       e->free ? "free" : "live", e->retired ? ",retired" : "", e->fg ? ",fg" : "",
+                       peb && e->peb == peb ? ",own" : "" );
+        if (o > (int)sizeof line - 96 || i + 1 == ios_tail_carve_n)
+        {
+            dprintf( 2, "[jit-pool] carve map:%s\n", line );
+            o = 0;
+        }
+    }
+    pthread_mutex_unlock( &ios_tail_carve_lock );
+}
+
 /* pool-carve-merge-test:begin (tests/host/check-pool-code-exit.py compiles this region) */
 /* madeira-bcd pool-merge (env.MADEIRA_POOL_CARVE_MERGE = 1; default off): carves are cut once and never merged, so a pool whose free
  * carves add up to hundreds of MB can still refuse one 128 MB buffer, and a 16 KB dispatcher request takes a whole free 16-32 MB
@@ -40805,6 +40894,7 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                             (unsigned long)alloc_size, (unsigned long)cap,
                             (unsigned long)ios_jit_tail_reserved);
                 }
+                ios_tail_carve_map_dump( "refusing", alloc_size, cap, carve_peb );   /* madeira-m5 0.1.746: log only */
                 return STATUS_NO_MEMORY;
             }
             if (alloc_size > TAIL_SMALL && !low_fits) {
@@ -40814,6 +40904,7 @@ static inline __attribute__((always_inline)) NTSTATUS ios_nt_impl_NtAllocateVirt
                     dprintf(2, "[jit-pool] tail BIG: granting 0x%lx (tail_resv=0x%lx) rev=ml480\n",
                             (unsigned long)alloc_size, (unsigned long)ios_jit_tail_reserved);
                 }
+                ios_tail_carve_map_dump( "granting", alloc_size, budget_cap, carve_peb );   /* madeira-m5 0.1.746: log only */
             }
         }
         /* ml438 (#74): serve from the free-list first — see ios_tail_carves. */

@@ -99,6 +99,8 @@ static int racing_low_take(volatile size_t *used, size_t total, size_t want, siz
     }
     return ios_pool_low_take(used, total, want, off);
 }
+/* madeira-m5 0.1.746: the carve-map dump is log only (tests/host/check-hitch-01746.py) */
+static void ios_tail_carve_map_dump(const char *w, size_t a, size_t c, void *p) { (void)w; (void)a; (void)c; (void)p; }
 static int allocate(size_t *size_ptr, void **ret)
 {
 ''' + ec.replace('ios_pool_low_take(', 'racing_low_take(') + r'''

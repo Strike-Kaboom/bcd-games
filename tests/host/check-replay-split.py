@@ -76,7 +76,7 @@ for m in re.finditer(r'mad_tick\(\)', el):
 assert el.count('InterlockedExchangeAdd64(&g_rs_t[b], rs_sum[b])') == 1, 'globals once per list'
 print('PASS: mad_exec_list reads the timer only when replay-split is on and adds to the globals once per list')
 
-er = src[src.index('static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists) {'):]
+er = src[src.index('static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight) {'):]   # 0.1.746: the replay body (mad_ecl_run wraps it)
 er = er[:er.index('\n}\n')]
 for step in ('RS_LOCK', 'RS_PREBUILD', 'RS_BATCH', 'RS_FLUSH'):
     assert f'if (rs) mad_rs_step({step}, &rs_t);' in er, step

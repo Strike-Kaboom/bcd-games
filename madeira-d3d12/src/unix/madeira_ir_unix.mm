@@ -100,6 +100,10 @@ struct IRFns {
 static IRFns g_ir;
 static pthread_once_t g_ir_once = PTHREAD_ONCE_INIT;
 
+/* madeira-m5 0.1.746: elapsed ms, and which thread paid (defined with the DXIL cache below) */
+static double mad_ir_ms_since(const struct timespec *t0);
+static const char *mad_ir_payer(void);
+
 /* madeira-bcd (build 646, The Last of Us Part I): the converter's own sentence for a shader it refuses. On a phone only the error
  * code reached the log ("compile/link failed (dxil backend, code 7)"); the sentence, the one that named ml1140's fix ("... requires
  * targeting macOS 15, iOS 18, or later"), came only from a Mac. The payload of a compile error is a C string; it is copied with
@@ -140,6 +144,8 @@ static void ir_log_error_text(const IRError *err, uint32_t code, size_t dxil_len
  * a guest-controlled dlopen, and the guest has no way to know where the bundle
  * landed anyway. */
 static void ir_load_once(void) {
+    struct timespec t0;   /* madeira-m5 0.1.746 */
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     memset(&g_ir, 0, sizeof g_ir);
     g_ir.status = MADEIRA_IR_NO_DYLIB;
 
@@ -224,7 +230,8 @@ bind:
 
     g_ir.ready = 1;
     g_ir.status = MADEIRA_IR_OK;
-    fprintf(stderr, "[madeira-ir] converter ready (runtime DXIL conversion)\n");
+    fprintf(stderr, "[madeira-ir] converter ready (runtime DXIL conversion) in %.1f ms on %s\n",
+            mad_ir_ms_since(&t0), mad_ir_payer());
 }
 
 static IRShaderVisibility map_visibility(uint32_t v) {
@@ -1467,6 +1474,21 @@ static uint64_t g_dxc_cap, g_dxc_target, g_dxc_bytes;
 static uint32_t g_dxc_hits, g_dxc_misses, g_dxc_store_fail;
 static pthread_mutex_t g_dxc_prune_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* madeira-m5 0.1.746: the converter's load and the DXIL cache's index can run
+ * on the warm-up thread (mad_ir_warm_start) instead of a game thread's first
+ * conversion; their log lines say which thread paid and how long. */
+static __thread int t_mad_ir_warm;
+static double mad_ir_ms_since(const struct timespec *t0)
+{
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (double)(t1.tv_sec - t0->tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0->tv_nsec) / 1e6;
+}
+static const char *mad_ir_payer(void)
+{
+    return t_mad_ir_warm ? "the warm-up thread" : "a converting thread";
+}
+
 static int mad_env_is_zero(const char *name)
 {
     const char *v = getenv(name);
@@ -1508,11 +1530,59 @@ static void mad_dxc_init_once(void)
     mkdir(dir, 0755);
     {
         unsigned nfiles = 0, removed = 0;
+        struct timespec t0;   /* madeira-m5 0.1.746: the index's cost, and the thread that paid it */
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        pthread_mutex_lock(&g_dxc_prune_lock);   /* never alongside a background prune of the same directory */
         g_dxc_bytes = mad_dxc_prune(dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target, &nfiles, &removed);
-        dprintf(2, "[d3d12-dxil-cache] ml1990 enabled: %u entries, %llu KB, bound %llu MB, %u evicted; retry slots %s\n",
+        pthread_mutex_unlock(&g_dxc_prune_lock);
+        dprintf(2, "[d3d12-dxil-cache] ml1990 enabled: %u entries, %llu KB, bound %llu MB, %u evicted; retry slots %s; "
+                   "indexed in %.0f ms on %s\n",
                 nfiles, (unsigned long long)(g_dxc_bytes >> 10), cap_mb,
-                removed, g_dxc_slot_on ? "on" : "off");
+                removed, g_dxc_slot_on ? "on" : "off", mad_ir_ms_since(&t0), mad_ir_payer());
     }
+}
+
+/* madeira-m5 0.1.746: the size bound's eviction runs on a thread of its own.
+ * With the cache at its bound (504 of 512 MB in the Elden Ring run), the next
+ * store used to readdir + stat ~20,000 entries and unlink ~4,900 of them on the
+ * game's pipeline thread. Nothing in memory refers to a cache file: a load opens
+ * it by path, so an entry evicted under a reader is a miss (the shader converts
+ * again) or, already open, still reads whole; a store writes "<key>.mdxc.tmpN"
+ * (never a name the prune considers) and renames it into place. One prune at a
+ * time (mad_dxc_prune_claim); g_dxc_prune_lock keeps it apart from the startup
+ * index. If no thread can be made, the prune waits for the next store. */
+static int g_dxc_prune_busy;
+static void *mad_dxc_prune_main(void *arg)
+{
+    char dir[1200];
+    (void)arg;
+    if (mad_dxc_dir(dir, sizeof dir)) {
+        unsigned nfiles = 0, removed = 0;
+        uint64_t left;
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        pthread_mutex_lock(&g_dxc_prune_lock);
+        left = mad_dxc_prune(dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target, &nfiles, &removed);
+        /* stores made during the walk may be dropped from the count: the next walk finds them (as before) */
+        __atomic_store_n(&g_dxc_bytes, left, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_dxc_prune_lock);
+        dprintf(2, "[d3d12-dxil-cache] ml1990 bound reached: %u evicted, %u entries, %llu KB left "
+                   "(background, %.0f ms)\n", removed, nfiles, (unsigned long long)(left >> 10), mad_ir_ms_since(&t0));
+    }
+    mad_dxc_prune_release(&g_dxc_prune_busy);
+    return NULL;
+}
+/* 1 when a detached thread runs `fn`. */
+static int mad_ir_spawn(void *(*fn)(void *))
+{
+    pthread_attr_t at;
+    pthread_t th;
+    int rc;
+    if (pthread_attr_init(&at) != 0) return 0;
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    rc = pthread_create(&th, &at, fn, NULL);
+    pthread_attr_destroy(&at);
+    return rc == 0;
 }
 
 static void mad_dxc_count(int hit)
@@ -1570,13 +1640,13 @@ static void mad_dxc_store(uint64_t key, const void *blob, size_t len)
         return;
     }
     total = __atomic_add_fetch(&g_dxc_bytes, (uint64_t)len, __ATOMIC_RELAXED);
-    if (total > g_dxc_cap && mad_dxc_dir(dir, sizeof dir) && pthread_mutex_trylock(&g_dxc_prune_lock) == 0) {
-        unsigned nfiles = 0, removed = 0;
-        uint64_t left = mad_dxc_prune(dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target, &nfiles, &removed);
-        __atomic_store_n(&g_dxc_bytes, left, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&g_dxc_prune_lock);
-        dprintf(2, "[d3d12-dxil-cache] ml1990 bound reached: %u evicted, %u entries, %llu KB left\n",
-                removed, nfiles, (unsigned long long)(left >> 10));
+    /* madeira-m5 0.1.746: evicted on a thread of its own (mad_dxc_prune_main), never on this one */
+    if (mad_dxc_dir(dir, sizeof dir) && mad_dxc_prune_claim(total, g_dxc_cap, &g_dxc_prune_busy) &&
+        !mad_ir_spawn(mad_dxc_prune_main)) {
+        static int said;
+        mad_dxc_prune_release(&g_dxc_prune_busy);
+        if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 3)
+            dprintf(2, "[d3d12-dxil-cache] ml1990 bound reached but no prune thread could start; the next store tries again\n");
     }
 }
 
@@ -1738,7 +1808,48 @@ static uint32_t mad_ir_compat_flags(void) {
     return (uint32_t)cached;
 }
 
+/* madeira-m5 0.1.746: WARM-UP (MADEIRA_IR_REQ_WARM, sent at D3D12 device
+ * creation). The converter's dlopen and the DXIL cache's index used to run on
+ * the game thread that converted the first DXIL shader: in Elden Ring that was
+ * 70 s into the session, with the cache at 20,472 entries, inside a window the
+ * game ran at 1.4 fps. The same two pthread_once bodies now start on a detached thread of
+ * their own; a conversion that arrives first runs or waits for them in
+ * pthread_once exactly as before, so there is no second path to keep in step. */
+static int g_ir_warm_started;
+static void *mad_ir_warm_main(void *arg)
+{
+    (void)arg;
+    t_mad_ir_warm = 1;
+    pthread_once(&g_ir_once, ir_load_once);
+    if (g_ir.ready) {
+        pthread_once(&g_dxc_once, mad_dxc_init_once);   /* reads g_ir.ident_ok: after the converter */
+        if (g_dxc_disk_on) (void)mad_dxc_pack();
+    }
+    return NULL;
+}
+static int mad_ir_warm_start(struct madeira_ir_convert_args *a)
+{
+    int idle = 0;
+    const char *what = "already started";
+    if (__atomic_compare_exchange_n(&g_ir_warm_started, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (mad_ir_spawn(mad_ir_warm_main)) what = "started";
+        else {
+            __atomic_store_n(&g_ir_warm_started, 0, __ATOMIC_RELEASE);
+            what = "no thread: the first conversion loads the converter";
+        }
+        fprintf(stderr, "[madeira-ir] converter warm-up %s\n", what);
+    }
+    snprintf(a->ret_note, sizeof a->ret_note, "warm-up %s", what);
+    a->ret_status = MADEIRA_IR_OK;
+    return MADEIRA_IR_OK;
+}
+
 extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
+    /* madeira-m5 0.1.746: a warm-up request returns at once; the load runs elsewhere */
+    if (a && !a->dxil && !a->dxil_len && a->root_flags == MADEIRA_IR_REQ_WARM) {
+        a->ret_note[0] = '\0';
+        return mad_ir_warm_start(a);
+    }
     pthread_once(&g_ir_once, ir_load_once);
     if (!a) return MADEIRA_IR_UNSUPPORTED;
 

@@ -131,6 +131,8 @@ static int ios_tail_carve_occupied(const void *b, size_t s) { (void)b; (void)s; 
 ''' + region("pool-code-policy-test") + fg_class + helpers + region("pool-carve-merge-test") + \
     cut(src, "static int ios_pool_carve_merge_enabled(") + r'''
 static int tail_fg;
+/* madeira-m5 0.1.746: the carve-map dump is log only (tests/host/check-hitch-01746.py) */
+static void ios_tail_carve_map_dump(const char *w, size_t a, size_t c, void *p) { (void)w; (void)a; (void)c; (void)p; }
 static int allocate(size_t *size_ptr, void **ret)
 {
 ''' + ec + r'''

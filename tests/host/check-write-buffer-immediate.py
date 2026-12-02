@@ -78,7 +78,7 @@ check("replay: a ring slot holds the value, a 4-byte blit copies it",
 check("replay: only a written value sets wbi_flush", c.count("wbi_flush = 1") == 1 and "e->q->wbi_flush = 1;" in body)
 check("replay: the MC_WBI command goes through exec_copy",
       "case MC_FILL_BB: case MC_FILL_TEX: case MC_WBI: exec_copy(&e, c);" in c)
-ecl = func("mad_ecl_run")
+ecl = func("mad_ecl_run_ex")   # 0.1.746: mad_ecl_run is a wrapper of the replay body
 check("ExecuteCommandLists commits early only when wbi_flush is set",
       re.search(r"if \(q && q->wbi_flush\) \{.*?q->wbi_flush = 0;\s*mad_queue_flush\(q\);", ecl, re.S) is not None)
 

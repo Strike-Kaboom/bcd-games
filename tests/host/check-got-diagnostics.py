@@ -678,7 +678,7 @@ check("sampler-reduction / sampler-census default to 0",
 check("gpu-sync / pso-first-use / present-min-ms default to 0",
       'gs = mad_cfg_int_pe("gpu-sync", 0);' in SRC and 'pf = mad_cfg_int_pe("pso-first-use", 0);' in SRC and
       'pm = mad_cfg_int_pe("present-min-ms", 0);' in SRC)
-ecl = cut("static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists) {")
+ecl = cut("static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight) {")   # 0.1.746: the replay body (mad_ecl_run wraps it)
 check("gpu-sync: after the replay leaves the queue lock, commit and wait for the GPU",
       ecl.index("if (ml1021_q) LeaveCriticalSection(&ml1021_q->submit_lock);") <
       ecl.index("if (g_sd_state > 0 && g_gpu_sync && q) {") < ecl.index("mad_strict_drain(q->device);"))

@@ -426,4 +426,19 @@ static inline uint64_t mad_dxc_prune(const char *dir, const char *ext, uint64_t 
     return total;
 }
 
+/* madeira-m5 0.1.746: the prune runs on a background thread. 1 when the caller is
+ * the one to start it: the entries passed the bound and no prune is running. The
+ * prune (or the caller, when no thread could start) calls mad_dxc_prune_release. */
+static inline int mad_dxc_prune_claim(uint64_t total, uint64_t cap, int *busy)
+{
+    int idle = 0;
+    if (total <= cap) return 0;
+    return __atomic_compare_exchange_n(busy, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static inline void mad_dxc_prune_release(int *busy)
+{
+    __atomic_store_n(busy, 0, __ATOMIC_RELEASE);
+}
+
 #endif /* MADEIRA_DXIL_CACHE_H */

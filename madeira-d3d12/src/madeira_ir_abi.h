@@ -341,6 +341,13 @@ struct madeira_ir_loc {
  * (docs/got-corruption.md). A distinct value, so both shader caches key on it. */
 #define MADEIRA_IR_TOPOLOGY_PATCH_STRICT 0x104u
 
+/* madeira-m5 0.1.746: a warm-up request, not a conversion. dxil = 0, dxil_len = 0
+ * and root_flags = this value: the service starts loading the converter and
+ * indexing the DXIL cache on a thread of its own and returns MADEIRA_IR_OK at
+ * once (ret_note says whether it started one). The runtime ignores the answer.
+ * Sent once, at D3D12 device creation. */
+#define MADEIRA_IR_REQ_WARM 0x4d52574du   /* "MWRM" */
+
 struct madeira_ir_static_sampler {
     uint32_t filter, address_u, address_v, address_w;
     float mip_lod_bias;

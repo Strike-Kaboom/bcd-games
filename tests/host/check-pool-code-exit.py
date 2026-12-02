@@ -122,6 +122,8 @@ static int ios_tail_carve_scan(const void *base, size_t size, int strict)
 static int ios_tail_carve_occupied(const void *base, size_t size)
 { (void)base; (void)size; return occupied; }
 ''' + helpers + r'''
+/* madeira-m5 0.1.746: the carve-map dump is log only (tests/host/check-hitch-01746.py) */
+static void ios_tail_carve_map_dump(const char *w, size_t a, size_t c, void *p) { (void)w; (void)a; (void)c; (void)p; }
 static int allocate(size_t *size_ptr, void **ret)
 {
 ''' + ec + r'''

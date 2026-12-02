@@ -107,7 +107,7 @@ check("replay loop: clear-defer-carry hands pending clears to the next list only
       "    if (e.npend && q->rp_next && q->rp_carry && !q->rp_carry->renc && !q->rp_carry->npend && mad_clear_carry_on() > 0) {" in loop
       and "memcpy(k->pend, e.pend, e.npend * sizeof e.pend[0]); k->npend = e.npend; k->mode = e.mode;" in loop
       and loop.index("mad_clear_carry_on() > 0) {") < loop.index("InterlockedExchangeAdd(&g_tr_listend_flush, (LONG)e.npend);"))
-run = func("static void mad_ecl_run(")
+run = func("static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight) {")   # 0.1.746: the replay body (mad_ecl_run wraps it)
 check("mad_ecl_run: one carry slot per call, the next list per list, closed before a 48-list commit and at the end, "
       "under the submit lock",
       "memset(&rp_k, 0, sizeof rp_k); q->rp_carry = &rp_k; q->rp_next = NULL;" in run
