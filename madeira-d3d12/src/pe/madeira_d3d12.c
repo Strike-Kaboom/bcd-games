@@ -1963,24 +1963,30 @@ struct mad_fence {
  * its thread when it registers (on that thread, so the name is read once there with GetThreadDescription on the current thread); the
  * release adds the wait's time to the slot. 16 slots, then "other". The [perf] ml1109 line prints the top four per window. */
 #define MAD_PWT_N 16
-static struct { volatile LONG tid; volatile LONG64 ticks; volatile LONG n; char name[40]; } g_pwt[MAD_PWT_N];
+struct mad_pwt { volatile LONG tid; volatile LONG64 ticks; volatile LONG n; char name[40]; };
+static struct mad_pwt g_pwt[MAD_PWT_N];
 static volatile LONG64 g_pwt_other_ticks; static volatile LONG g_pwt_other_n;
-static unsigned mad_pwt_slot(void) {
+/* madeira-m5 0.1.747: the same table for list_Reset waits (mad_list_wait_idle; mad_tick units), printed in the [perf] ml1120 line,
+ * so a log names the thread that pays them (build 746: GXRenderThread was likely, not proven) */
+static struct mad_pwt g_prw[MAD_PWT_N];
+static volatile LONG64 g_prw_other_ticks; static volatile LONG g_prw_other_n;
+static unsigned mad_pwt_slot_in(struct mad_pwt *t) {
     LONG tid = (LONG)GetCurrentThreadId(); unsigned i;
     for (i = 0; i < MAD_PWT_N; i++) {
-        LONG cur = g_pwt[i].tid;
+        LONG cur = t[i].tid;
         if (cur == tid) return i;
-        if (!cur && InterlockedCompareExchange(&g_pwt[i].tid, tid, 0) == 0) {
+        if (!cur && InterlockedCompareExchange(&t[i].tid, tid, 0) == 0) {
             WCHAR *wn = NULL;
-            g_pwt[i].name[0] = 0;
-            if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &wn)) && wn) { WideCharToMultiByte(CP_UTF8, 0, wn, -1, g_pwt[i].name, sizeof g_pwt[i].name, NULL, NULL); LocalFree(wn); }
-            g_pwt[i].name[sizeof g_pwt[i].name - 1] = 0;
+            t[i].name[0] = 0;
+            if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &wn)) && wn) { WideCharToMultiByte(CP_UTF8, 0, wn, -1, t[i].name, sizeof t[i].name, NULL, NULL); LocalFree(wn); }
+            t[i].name[sizeof t[i].name - 1] = 0;
             return i;
         }
-        if (g_pwt[i].tid == tid) return i;   /* this thread's other waiter claimed it in between */
+        if (t[i].tid == tid) return i;   /* this thread's other waiter claimed it in between */
     }
     return MAD_PWT_N;
 }
+static unsigned mad_pwt_slot(void) { return mad_pwt_slot_in(g_pwt); }
 static void mad_pwt_add(unsigned slot, LONG64 ticks) {
     if (slot < MAD_PWT_N) { InterlockedExchangeAdd64(&g_pwt[slot].ticks, ticks); InterlockedIncrement(&g_pwt[slot].n); }
     else { InterlockedExchangeAdd64(&g_pwt_other_ticks, ticks); InterlockedIncrement(&g_pwt_other_n); }
@@ -2392,7 +2398,14 @@ struct mad_list {
      * the last latch per parameter (its table and cdata offset + 1) */
     struct mad_rootsig *rec_rs[2]; UINT64 rec_tab[2][MAD_ROOT_PARAM_MAX]; struct mad_heap *rec_heap;
     UINT64 lat_va[2][MAD_ROOT_PARAM_MAX]; unsigned lat_data[2][MAD_ROOT_PARAM_MAX];
+    /* madeira-m5 0.1.747 list-handoff (see mad_lview_take): after every member the x64 leaves mirror, so no offset moves */
+    struct mad_lstore *lent;   /* list: the storage set its queued replays read (NULL: none lent); view: the set it reads */
+    struct mad_lstore *spare;  /* list: an empty storage header kept for its next lend */
+    struct mad_list *vnext;    /* view: the free views' link */
+    int is_view;               /* a replay view: a copy of a list's replay fields, never seen by the application */
 };
+/* madeira-m5 0.1.747 list-handoff: a view copies the list up to here; the static-cbv recording state after it is never replayed */
+#define MAD_LIST_REPLAY_BYTES offsetof(struct mad_list, rec_rs)
 
 static void STDMETHODCALLTYPE list_SetPipelineState(ID3D12GraphicsCommandList *This, ID3D12PipelineState *pso);   /* madeira-bcd: a bundle's initial PSO */
 static struct mad_cmd *mad_list_push(struct mad_list *l, enum mad_ck kind) {
@@ -2450,10 +2463,19 @@ static HRESULT STDMETHODCALLTYPE list_QI(ID3D12GraphicsCommandList *This, REFIID
     return mad_qi(o, riid, out, 1);
 }
 static ULONG STDMETHODCALLTYPE list_AddRef(ID3D12GraphicsCommandList *This) { return mad_addref((struct mad_obj *)This); }
+static void mad_lview_put(struct mad_list *v);
+static int mad_lstore_drop(struct mad_lstore *st);
 static ULONG STDMETHODCALLTYPE list_Release(ID3D12GraphicsCommandList *This) {
     struct mad_list *l = (struct mad_list *)This;
-    LONG r = InterlockedDecrement(&l->refs);
+    LONG r;
+    if (l->is_view) { mad_lview_put(l); return 0; }   /* madeira-m5 0.1.747 list-handoff: the worker is done with a replay view */
+    r = InterlockedDecrement(&l->refs);
     if (r == 0) { mad_pd_purge(This);   /* ml1143 */
+        if (l->lent) {   /* madeira-m5 0.1.747: the arrays are lent: freed below when no replay holds them, else by the last replay */
+            if (mad_lstore_drop(l->lent)) free(l->lent);
+            else { l->cmds = NULL; l->used = NULL; l->cdata = NULL; }
+        }
+        free(l->spare);   /* 0.1.747: an empty header */
         if (l->alloc && !l->closed) InterlockedDecrement(&l->alloc->recording);
         if (l->alloc) ID3D12CommandAllocator_Release((ID3D12CommandAllocator *)l->alloc);
         for (unsigned k = 0; k < l->nrings; k++) {
@@ -2466,7 +2488,8 @@ static ULONG STDMETHODCALLTYPE list_Release(ID3D12GraphicsCommandList *This) {
     }
     return (ULONG)r;
 }
-static void mad_list_wait_idle(struct mad_list *l);
+static void mad_list_wait_idle(struct mad_list *l, LONG floor);
+static void mad_list_unlend(struct mad_list *l);
 static int mad_scbv_on(void);   /* madeira-m5 0.1.728 */
 static HRESULT STDMETHODCALLTYPE list_Close(ID3D12GraphicsCommandList *This) {
     struct mad_list *l = (struct mad_list *)This;
@@ -2483,7 +2506,12 @@ static HRESULT STDMETHODCALLTYPE list_Reset(ID3D12GraphicsCommandList *This,
     (void)pso;
     if (!l->closed) MAD_FAIL("list_Reset while recording", E_FAIL, l->type, 0);   /* reset while recording */
     if (!allocator) MAD_FAIL("list_Reset null allocator", E_INVALIDARG, l->type, 0);
-    if (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE)) mad_list_wait_idle(l);   /* ml1120: the submission worker still replays it (0.1.746: acquire, see mad_ecl_run_ex) */
+    {   /* madeira-m5 0.1.747 list-handoff: storage lent to queued replay views costs no wait (mad_list_unlend); the lend holds one
+         * count of its own (mad_lview_take), so only jobs that replay the list itself are waited for, and before the arrays change */
+        const LONG floor = l->lent ? 1 : 0;
+        if (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE) > floor) mad_list_wait_idle(l, floor);   /* ml1120: the submission worker still replays it (0.1.746: acquire, see mad_ecl_run_ex) */
+        if (l->lent) mad_list_unlend(l);
+    }
     if (l->alloc != (struct mad_alloc *)allocator) {
         if (l->alloc) ID3D12CommandAllocator_Release((ID3D12CommandAllocator *)l->alloc);
         l->alloc = (struct mad_alloc *)allocator;
@@ -13363,9 +13391,182 @@ static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandLi
 static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists) {
     mad_ecl_run_ex(This, count, lists, 0);
 }
+/* madeira-m5 0.1.747 B1a: a list_Reset that still waits (a job that replays the list itself, list-handoff = 0) parks on a wake
+ * instead of the Sleep(0) ladder, which Wine's iOS NtYieldExecution turns into usleep(100) after 256 yields (GXRenderThread sat in
+ * NtDelayExecution -> NtYieldExecution -> usleep in build 746's samples). One process-wide lock and condition: a list may be queued
+ * on more than one queue, and a CRITICAL_SECTION condition is what the DLL already imports. The waiter counts itself in with an
+ * interlocked add before it reads the list's count under the lock; the worker drops the count with an interlocked add before it
+ * reads the waiter count, so one of the two sees the other: a wake is never lost, and the 4 ms sleep slices are only a backstop. */
+static CRITICAL_SECTION g_reset_lock; static CONDITION_VARIABLE g_reset_cv; static volatile LONG g_reset_ready, g_reset_waiters;
+static volatile LONG g_perf_reset_parked;   /* [perf] ml1120: Reset waits that parked on the wake */
+static void mad_reset_wake(void) {
+    if (__atomic_load_n(&g_reset_waiters, __ATOMIC_SEQ_CST) && __atomic_load_n(&g_reset_ready, __ATOMIC_ACQUIRE) == 1) {
+        EnterCriticalSection(&g_reset_lock);
+        WakeAllConditionVariable(&g_reset_cv);
+        LeaveCriticalSection(&g_reset_lock);
+    }
+}
 static void mad_ecl_release_list(ID3D12CommandList *const *lists, UINT i, int rel_inflight) {
     struct mad_list *l = (struct mad_list *)lists[i];
-    if (rel_inflight && l) InterlockedDecrement(&l->inflight);
+    if (rel_inflight && l && !l->is_view) {   /* madeira-m5 0.1.747: a view holds no count (mad_lview_take) */
+        InterlockedDecrement(&l->inflight);
+        mad_reset_wake();   /* 0.1.747 B1a: a Reset may be waiting for this list (or for its count to reach its lend's 1) */
+    }
+}
+
+/* madeira-m5 0.1.747 LIST HANDOFF (bcd.cfg list-handoff, default 1; 0 = list_Reset waits, as in 0.1.746).
+ * With async-submit, list_Reset of a list the submission worker had not replayed yet waited for that replay, and the worker replays
+ * in order behind everything queued before it, so a Reset waited out the queue's backlog: Elden Ring + Seamless Co-op on build 746
+ * ("list Reset waits" 5.5 ms/frame in 9.2 waits; 60-110 ms/frame while presents starved for a drawable, which held the game's
+ * recording thread and, behind it, the main thread).
+ * Now ExecuteCommandLists queues a VIEW of each list instead of the list: a pooled struct mad_list that holds a copy of every replay
+ * field (MAD_LIST_REPLAY_BYTES; the list is closed, so they hold still until its Reset), its own argument-ring arrays (the replay grows
+ * them, and mad_ecl_run_ex parks a view's chunks with the open batch whether or not ring-share is on, so they retire with its serial),
+ * and its own reference to the allocator (a Reset may drop the list's). The recorded arrays (cmds, used, cdata) are not copied: they
+ * are LENT through a refcounted struct mad_lstore -- one count for the list's claim, one per view. list_Reset ends the claim: if a
+ * view still holds the set, the list records into another set from the pool (best fit; or empty arrays mad_grow fills) and the last
+ * view returns the old one to the pool; if none does, the arrays are the list's again. So Reset never waits for a lent set.
+ * The worker reads only the view, so nothing it reads changes under it, and nothing a view holds is freed before the view is done:
+ * views drop after the WHOLE replay (list_Release -> mad_lview_put), later than 0.1.746's per-list release, so what rp-carry,
+ * cs-carry, rp-discard and encode-batch look at in the lists after the one replaying stays put as well.
+ *   - The lend holds one inflight count (taken with the set, dropped by the Reset that ends the lend), so the x64 leaf's Reset, which
+ *     takes its own path only at inflight 0, hands a lent list to list_Reset. A job that replays the LIST ITSELF (a frame capture or
+ *     sync diagnostics were on at ExecuteCommandLists, or no view could be had) is still waited for, before the arrays change.
+ *   - The same closed list submitted twice (in one call or in two) gets two views of one set; Close of a lent list fails as every
+ *     second Close does; the list's final Release while views are queued leaves the set to them.
+ *   - Frame captures and sync diagnostics queue the list itself, as before (their replays keep the whole-batch release).
+ *   - A view needs the GPU timeline (d->gpu_event): its parked chunks are reused only once the GPU has passed their batch.
+ * The pools are process-wide and bounded (MAD_LH_POOL_MAX sets of MAD_LH_POOL_BYTES together, MAD_LH_VIEWS_MAX views): a list holds
+ * no device reference, so nothing here depends on a device outliving its lists. Steady state allocates nothing. */
+struct mad_lstore {
+    struct mad_lstore *next;     /* the free sets' link */
+    volatile LONG refs;          /* the list's claim (until its Reset or final Release) + one per queued view */
+    struct mad_cmd *cmds; unsigned ccap;
+    struct mad_resource **used; unsigned ucap;
+    UINT32 *cdata; unsigned cdcap;
+};
+#define MAD_LH_POOL_MAX 128
+#define MAD_LH_POOL_BYTES (64ull << 20)
+#define MAD_LH_VIEWS_MAX 512
+static int g_list_handoff = -1;
+static SRWLOCK g_lh_lock = SRWLOCK_INIT;
+static struct mad_lstore *g_lh_sets; static unsigned g_lh_nsets; static UINT64 g_lh_set_bytes;   /* free sets, under g_lh_lock */
+static struct mad_list *g_lh_views; static unsigned g_lh_nviews;                                  /* free views, under g_lh_lock */
+static volatile LONG g_perf_lh_views, g_perf_handoffs, g_perf_handoff_empty, g_perf_lh_fallbacks;   /* [perf] ml1120, per window */
+static int mad_list_handoff_on(void) {
+    if (g_list_handoff < 0) {
+        g_list_handoff = mad_cfg_int_pe("list-handoff", 1) ? 1 : 0;   /* 0.1.747: 1 (default) = with async-submit, ExecuteCommandLists queues a view of each list that is lent its recorded storage, so list_Reset never waits for the submission worker's replay; 0 = list_Reset waits for it, as before */
+        d3d12_log("[madeira-d3d12] 0.1.747 list-handoff = %d (%s)\n", g_list_handoff,
+                  g_list_handoff ? "with async-submit, list_Reset lends a queued list's recorded storage to its replay instead of waiting for it"
+                                 : "list_Reset waits for the submission worker's replay, as before");
+    }
+    return g_list_handoff;
+}
+static UINT64 mad_lstore_bytes(const struct mad_lstore *st) {
+    return (UINT64)st->ccap * sizeof *st->cmds + (UINT64)st->ucap * sizeof *st->used + (UINT64)st->cdcap * sizeof *st->cdata;
+}
+/* The last holder of a set: back to the pool, or freed past the pool's bounds. */
+static void mad_lstore_recycle(struct mad_lstore *st) {
+    UINT64 b = mad_lstore_bytes(st);
+    AcquireSRWLockExclusive(&g_lh_lock);
+    if (g_lh_nsets < MAD_LH_POOL_MAX && g_lh_set_bytes + b <= MAD_LH_POOL_BYTES) {
+        st->next = g_lh_sets; g_lh_sets = st; g_lh_nsets++; g_lh_set_bytes += b; st = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_lh_lock);
+    if (st) { free(st->cmds); free(st->used); free(st->cdata); free(st); }
+}
+/* A set for a list whose arrays stay with its views: the smallest pooled one with room for `want` commands (the list's last set, so
+ * the list need not grow it again), else the largest. NULL when the pool is empty. */
+static struct mad_lstore *mad_lstore_take(unsigned want) {
+    struct mad_lstore *st, **at, **best = NULL;
+    AcquireSRWLockExclusive(&g_lh_lock);
+    for (at = &g_lh_sets; *at; at = &(*at)->next) {
+        st = *at;
+        if (!best || (st->ccap >= want ? ((*best)->ccap < want || st->ccap < (*best)->ccap)
+                                       : ((*best)->ccap < want && st->ccap > (*best)->ccap)))
+            best = at;
+    }
+    st = best ? *best : NULL;
+    if (st) { *best = st->next; st->next = NULL; g_lh_nsets--; g_lh_set_bytes -= mad_lstore_bytes(st); }
+    ReleaseSRWLockExclusive(&g_lh_lock);
+    return st;
+}
+/* The list's claim ends (its Reset, or its final Release). 1: no view holds the set, so its arrays are the list's own again and the
+ * header is the caller's; 0: the last view frees it, and the caller must not touch *st again. The interlocked add orders every read
+ * a view made of the arrays before whatever the list writes into them next. */
+static int mad_lstore_drop(struct mad_lstore *st) {
+    return InterlockedDecrement(&st->refs) == 0;
+}
+/* list_Reset of a lent list (application thread; list_Reset has already waited for every job that replays the list itself). */
+static void mad_list_unlend(struct mad_list *l) {
+    struct mad_lstore *st = l->lent, *hdr;
+    const unsigned want = st->ccap;   /* read before the drop: the set may be gone right after it */
+    l->lent = NULL;
+    if (mad_lstore_drop(st)) {   /* every view is done: the arrays (still l->cmds, l->used, l->cdata) are the list's again */
+        st->cmds = NULL; st->used = NULL; st->cdata = NULL; st->ccap = st->ucap = st->cdcap = 0;
+        hdr = st;
+    } else {   /* views still read them and free them: record into another set */
+        hdr = mad_lstore_take(want);
+        if (hdr) {
+            l->cmds = hdr->cmds; l->ccap = hdr->ccap; l->used = hdr->used; l->ucap = hdr->ucap; l->cdata = hdr->cdata; l->cdcap = hdr->cdcap;
+            hdr->cmds = NULL; hdr->used = NULL; hdr->cdata = NULL; hdr->ccap = hdr->ucap = hdr->cdcap = 0;
+        } else {
+            l->cmds = NULL; l->ccap = 0; l->used = NULL; l->ucap = 0; l->cdata = NULL; l->cdcap = 0;   /* mad_grow allocates them */
+            InterlockedIncrement(&g_perf_handoff_empty);
+        }
+        InterlockedIncrement(&g_perf_handoffs);
+    }
+    if (hdr) { if (l->spare) free(hdr); else l->spare = hdr; }   /* the next lend's header */
+    InterlockedDecrement(&l->inflight);   /* the lend's count (mad_lview_take) */
+}
+static void mad_lview_pool_put(struct mad_list *v) {
+    AcquireSRWLockExclusive(&g_lh_lock);
+    if (g_lh_nviews < MAD_LH_VIEWS_MAX) { v->vnext = g_lh_views; g_lh_views = v; g_lh_nviews++; v = NULL; }
+    ReleaseSRWLockExclusive(&g_lh_lock);
+    if (v) { free(v->rings); free(v->ring_cpu); free(v->ring_gpu); free(v); }
+}
+/* ExecuteCommandLists with async-submit, on the calling thread, for a closed list that passed validation: a view of it for the
+ * worker to replay, or NULL (the list itself is queued and counted, as before). */
+static struct mad_list *mad_lview_take(struct mad_list *l) {
+    struct mad_list *v;
+    struct mad_lstore *st = l->lent;
+    obj_handle_t *rings; void **ring_cpu; UINT64 *ring_gpu;
+    if (mad_list_handoff_on() <= 0 || g_capture_on || g_sd_state != 0 || !l->closed || !l->device || !l->device->gpu_event) return NULL;
+    AcquireSRWLockExclusive(&g_lh_lock);
+    if ((v = g_lh_views)) { g_lh_views = v->vnext; g_lh_nviews--; }
+    ReleaseSRWLockExclusive(&g_lh_lock);
+    if (!v && !(v = calloc(1, sizeof *v))) { InterlockedIncrement(&g_perf_lh_fallbacks); return NULL; }
+    if (!st) {   /* the first view of this recording: lend the list's arrays */
+        if ((st = l->spare)) l->spare = NULL;
+        else if (!(st = calloc(1, sizeof *st))) { mad_lview_pool_put(v); InterlockedIncrement(&g_perf_lh_fallbacks); return NULL; }
+        st->next = NULL;
+        st->cmds = l->cmds; st->ccap = l->ccap; st->used = l->used; st->ucap = l->ucap; st->cdata = l->cdata; st->cdcap = l->cdcap;
+        st->refs = 1;   /* the list's claim */
+        l->lent = st;
+        InterlockedIncrement(&l->inflight);   /* the lend's count: the x64 leaf's Reset takes list_Reset while it is held */
+    }
+    InterlockedIncrement(&st->refs);
+    rings = v->rings; ring_cpu = v->ring_cpu; ring_gpu = v->ring_gpu;   /* the view's own arrays; the replay reallocs them */
+    memcpy(v, l, MAD_LIST_REPLAY_BYTES);
+    v->rings = rings; v->ring_cpu = ring_cpu; v->ring_gpu = ring_gpu; v->nrings = 0; v->ring_used = 0;
+    v->refs = 1; v->inflight = 0; v->x64_flags = 0;
+    v->lent = st; v->spare = NULL; v->vnext = NULL; v->is_view = 1;
+    if (v->alloc) ID3D12CommandAllocator_AddRef((ID3D12CommandAllocator *)v->alloc);
+    InterlockedIncrement(&g_perf_lh_views);
+    return v;
+}
+/* The submission worker, after the whole replay that held view v (list_Release of a queued view). */
+static void mad_lview_put(struct mad_list *v) {
+    struct mad_lstore *st = v->lent;
+    if (v->nrings) {   /* mad_ring_park found no room: retire them as a list's Reset does, and what the GPU is done with to the pool */
+        mad_list_rings_rewind(v);
+        if (v->nrings && v->ring_q && v->ring_q->device) mad_ring_pool_put(v->ring_q->device, v);
+        v->nrings = 0;   /* (none left: a view exists only with the GPU timeline the two above need) */
+    }
+    if (v->alloc) ID3D12CommandAllocator_Release((ID3D12CommandAllocator *)v->alloc);
+    v->alloc = NULL; v->lent = NULL;
+    if (st && mad_lstore_drop(st)) mad_lstore_recycle(st);   /* the list was reset or released since: the set is free */
+    mad_lview_pool_put(v);
 }
 static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandList *const *lists, int rel_inflight) {
     /* ml1021: hold the queue for the WHOLE replay. A concurrent Present ->
@@ -13431,6 +13632,7 @@ static void mad_ecl_run_ex(ID3D12CommandQueue *This, UINT count, ID3D12CommandLi
         if ((rp_k.cenc || rp_k.benc) && l != rp_want) mad_cs_close(q);   /* madeira-m5 0.1.730 cs-carry */
         q->rp_next = mad_rp_next(q, count, lists, i); rp_want = q->rp_next; q->rp_idx = i;
         if (l) mad_exec_list(q, l, q->open_cb);   /* times itself */
+        if (l && l->is_view && l->nrings && q->device->gpu_event) mad_ring_park(q, l);   /* madeira-m5 0.1.747: a view keeps no chunk past its replay, ring-share or not (mad_lview_take) */
         if (l) { q->ecl_first_list = 0; nrun++; }   /* madeira-m5 0.1.717: the lists behind it belong to the same call */
         if (rs) rs_t = mad_tick();
         q->open_lists++;
@@ -13547,6 +13749,10 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
                               i, (long)l->recorded_generation, (long)l->alloc->generation);
                     q->rejected++;
                     continue;
+                }
+                {   /* madeira-m5 0.1.747 list-handoff: a view lent the recorded storage, so list_Reset need not wait for the replay */
+                    struct mad_list *v = mad_lview_take(l);
+                    if (v) { j->lists[n++] = v; continue; }
                 }
                 list_AddRef((ID3D12GraphicsCommandList *)l);
                 InterlockedIncrement(&l->inflight);
@@ -13726,12 +13932,32 @@ static void mad_perf_present(void) {
                 LONGLONG pt = pq ? InterlockedExchange64(&pq->perf_worker_ticks, 0) : 0;
                 LONG pj = pq ? InterlockedExchange(&pq->perf_jobs, 0) : 0;
                 double np = g_perf_presents ? (double)g_perf_presents : 1.0, ms = 1000.0 / (double)mad_tick_freq() / np;   /* 0.1.718: every field below is in mad_tick units */
+                char rw[400]; int ro = 0;
+                {   /* madeira-m5 0.1.747: the threads that paid the Reset waits, the top four by time (the slots and names stay) */
+                    int order[MAD_PWT_N], cnt = 0, a, b;
+                    for (a = 0; a < MAD_PWT_N; a++) if (g_prw[a].tid && g_prw[a].n) order[cnt++] = a;
+                    for (a = 1; a < cnt; a++) for (b = a; b > 0 && g_prw[order[b]].ticks > g_prw[order[b - 1]].ticks; b--) { int tmp = order[b]; order[b] = order[b - 1]; order[b - 1] = tmp; }
+                    for (a = 0; a < cnt && a < 4; a++) {
+                        int s = order[a];
+                        ro += snprintf(rw + ro, sizeof rw - ro, "%s%04lx '%s' %.2f ms (%.1f)", a ? ", " : "", (unsigned long)g_prw[s].tid, g_prw[s].name,
+                                       (double)g_prw[s].ticks * ms, g_prw[s].n / np);
+                    }
+                    if (cnt > 4) ro += snprintf(rw + ro, sizeof rw - ro, ", ...");
+                    if (g_prw_other_n) ro += snprintf(rw + ro, sizeof rw - ro, "%sother threads %.2f ms (%.1f)", ro ? "; " : "", (double)g_prw_other_ticks * ms, g_prw_other_n / np);
+                    for (a = 0; a < MAD_PWT_N; a++) { g_prw[a].ticks = 0; g_prw[a].n = 0; }
+                    g_prw_other_ticks = 0; g_prw_other_n = 0;
+                }
                 d3d12_log("[perf] ml1120 async per frame: worker busy %.2f ms (%.1f jobs; the present queue's worker alone %.2f ms, %.1f jobs), Present drain %.2f ms, list Reset waits %.2f ms (%.1f; "
-                          "0.1.746: %.2f reached Sleep(1); then committing the list's still-open batch %.2f ms (%.1f)), queue-Wait jobs blocked %.2f ms\n",
+                          "0.1.746: %.2f reached Sleep(1); then committing the list's still-open batch %.2f ms (%.1f)), queue-Wait jobs blocked %.2f ms; "
+                          "0.1.747 list-handoff: %.1f views queued, handoffs %.1f (%.1f into empty storage), %.1f views refused for want of memory, "
+                          "%.1f waits parked on the worker's wake; Reset waits by thread: %s\n",
                           (double)g_perf_worker_ticks * ms, (double)g_perf_jobs / np, (double)pt * ms, (double)pj / np,
                           (double)g_perf_drain_ticks * ms, (double)g_perf_resetwait_ticks * ms, (double)g_perf_resetwaits / np,
                           (double)g_perf_reset_slept / np, (double)g_perf_rewind_ticks * ms, (double)g_perf_rewinds / np,
-                          (double)g_perf_waitjob_ticks * ms);
+                          (double)g_perf_waitjob_ticks * ms,
+                          InterlockedExchange(&g_perf_lh_views, 0) / np, InterlockedExchange(&g_perf_handoffs, 0) / np,
+                          InterlockedExchange(&g_perf_handoff_empty, 0) / np, InterlockedExchange(&g_perf_lh_fallbacks, 0) / np,
+                          InterlockedExchange(&g_perf_reset_parked, 0) / np, ro ? rw : "none");
                 {   /* madeira-m5 0.1.716 P4b: the ml1128 per-kind split (mad_xp), as the delta since the last line. The unix
                      * sampler ([xp], MADEIRA_PROBES) reads the live cumulative counters, so nothing here writes them. */
                     static LONG64 last[14];
@@ -14756,6 +14982,10 @@ static int mad_async_on(void) {
             InitializeCriticalSection(&g_commit_lock); InitializeConditionVariable(&g_commit_cv);
             InterlockedExchange(&g_commit_ready, 1);
         }
+        if (g_async_submit && !InterlockedExchange(&g_reset_ready, 2)) {   /* madeira-m5 0.1.747 B1a: mad_reset_park / mad_reset_wake */
+            InitializeCriticalSection(&g_reset_lock); InitializeConditionVariable(&g_reset_cv);
+            InterlockedExchange(&g_reset_ready, 1);
+        }
         d3d12_log("[madeira-d3d12] ml1120 async-submit = %d (%s)\n", g_async_submit,
                   g_async_submit ? "ExecuteCommandLists/Signal/Wait are replayed by a per-queue worker, in order" : "replay on the calling thread");
     }
@@ -15123,12 +15353,26 @@ static void mad_present_throttle(struct mad_queue *q) {
  * yield phase is bounded by time, not by a count: 4096 Sleep(0)s lasted anywhere from ~1 to many ms depending on what else was
  * runnable, so whether a wait reached Sleep(1) (and its overshoot of up to a scheduler tick) depended on load. With per-list release
  * (mad_ecl_run_ex) a wait lasts about one list's replay; it now yields for up to 4 ms before it sleeps, and the waits that still
- * reach Sleep(1) are counted (g_perf_reset_slept, the ml1120 line). */
-static void mad_list_wait_idle(struct mad_list *l) {
+ * reach Sleep(1) are counted (g_perf_reset_slept, the ml1120 line).
+ * madeira-m5 0.1.747: waits for the count to fall to `floor` (1 while the list's storage is lent: mad_lview_take), and after the
+ * spin parks on the worker's wake (B1a: mad_reset_park) once that exists; the Sleep(0) ladder stays only for before it does. Each
+ * wait is added to its thread's slot (g_prw). */
+static void mad_reset_park(struct mad_list *l, LONG floor) {
+    DWORD err = GetLastError();   /* a sleep that times out sets ERROR_TIMEOUT; list_Reset leaves the caller's last error alone */
+    InterlockedIncrement(&g_perf_reset_parked);
+    EnterCriticalSection(&g_reset_lock);
+    InterlockedIncrement(&g_reset_waiters);   /* before the count is read: mad_reset_wake sees this or the wait sees the count */
+    while (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE) > floor) SleepConditionVariableCS(&g_reset_cv, &g_reset_lock, 4);
+    InterlockedDecrement(&g_reset_waiters);
+    LeaveCriticalSection(&g_reset_lock);
+    SetLastError(err);
+}
+static void mad_list_wait_idle(struct mad_list *l, LONG floor) {
     UINT64 t0 = mad_tick(), t1, yield_end = t0 + mad_tick_freq() / 250; unsigned spins = 0;   /* madeira-m5 0.1.718: mad_tick units, as every [perf] ml1120 field */
-    int slept = 0;
-    while (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE)) {
+    int slept = 0; unsigned slot;
+    while (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE) > floor) {
         if (++spins < 256) YieldProcessor();
+        else if (__atomic_load_n(&g_reset_ready, __ATOMIC_ACQUIRE) == 1) mad_reset_park(l, floor);   /* madeira-m5 0.1.747 B1a */
         else if (mad_tick() < yield_end) Sleep(0);
         else { Sleep(1); slept = 1; }
     }
@@ -15136,6 +15380,9 @@ static void mad_list_wait_idle(struct mad_list *l) {
     t1 = mad_tick();
     InterlockedExchangeAdd64(&g_perf_resetwait_ticks, (LONG64)(t1 - t0));
     InterlockedIncrement(&g_perf_resetwaits);
+    slot = mad_pwt_slot_in(g_prw);   /* madeira-m5 0.1.747: by thread */
+    if (slot < MAD_PWT_N) { InterlockedExchangeAdd64(&g_prw[slot].ticks, (LONG64)(t1 - t0)); InterlockedIncrement(&g_prw[slot].n); }
+    else { InterlockedExchangeAdd64(&g_prw_other_ticks, (LONG64)(t1 - t0)); InterlockedIncrement(&g_prw_other_n); }
 }
 
 /* ---- device -------------------------------------------------------------- */
@@ -27819,6 +28066,7 @@ __declspec(dllexport) HRESULT WINAPI MadeiraD3D12CreateDevice(IUnknown *adapter,
         d3d12_log("[madeira-d3d12] ml1061 GPU timeline event %s: fences are %s\n", d->gpu_event ? "created" : "UNAVAILABLE",
                   d->gpu_event ? "delivered asynchronously" : "synchronous (old behaviour)");
     }
+    mad_list_handoff_on();   /* madeira-m5 0.1.747: logs "0.1.747 list-handoff = N" once */
     if (d->mtl_device && d->mtl_queue) {
         struct WMTBufferInfo nbi;
         d->resset = MTLDevice_newResidencySet(d->mtl_device, 4096);

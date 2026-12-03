@@ -94,7 +94,7 @@ def region(text, tag):
 
 
 # ---- 1. source pins ------------------------------------------------------------------------------------------------------------
-check("build number is 746", build_number == "746", build_number)
+check("build number is 746 or later (0.1.747 list-handoff builds on this)", build_number.isdigit() and int(build_number) >= 746, build_number)
 check("the m5 workflow runs this check right after check-cef-rehold-and-walk.py",
       "python3 tests/host/check-cef-rehold-and-walk.py\n          python3 tests/host/check-hitch-01746.py\n" in workflow)
 
@@ -213,8 +213,8 @@ check("mad_ecl_run_ex releases a list when refused (3 ways) and after its replay
 check("the caller-owned path releases nothing (mad_ecl_run passes 0); ExecuteCommandLists still counts each list it queues",
       "mad_ecl_run_ex(This, count, lists, 0);" in definition(pe, "mad_ecl_run")
       and "InterlockedIncrement(&l->inflight);" in definition(pe, "queue_ExecuteCommandLists"))
-check("list_Reset reads inflight with acquire",
-      "if (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE)) mad_list_wait_idle(l);" in definition(pe, "list_Reset"))
+check("list_Reset reads inflight with acquire (0.1.747: down to the lend's own count, check-list-handoff-01747.py)",
+      "if (__atomic_load_n(&l->inflight, __ATOMIC_ACQUIRE) > floor) mad_list_wait_idle(l, floor);" in definition(pe, "list_Reset"))
 check("the ring rewind's commit of a still-open batch is timed into the ml1120 line",
       in_order(definition(pe, "mad_list_rings_rewind"), "UINT64 t0 = mad_tick();", "mad_queue_flush(q);",
                "InterlockedExchangeAdd64(&g_perf_rewind_ticks", "InterlockedIncrement(&g_perf_rewinds);")
@@ -400,7 +400,7 @@ static LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 x, LONG64 
 static void EnterCriticalSection(CRITICAL_SECTION *c) { c->depth++; }
 static void LeaveCriticalSection(CRITICAL_SECTION *c) { c->depth--; }
 struct mad_alloc { LONG generation; };
-struct mad_list { int closed; struct mad_alloc *alloc; LONG recorded_generation; volatile LONG inflight; int id; };
+struct mad_list { int closed; struct mad_alloc *alloc; LONG recorded_generation; volatile LONG inflight; int id; int is_view; unsigned nrings; };   /* 0.1.747: + is_view, nrings */
 struct mad_device { obj_handle_t resset; LONG resset_dirty; obj_handle_t mtl_queue, gpu_event; int ncap; volatile LONG64 gpu_serial_committed; };
 struct mad_rp_carry { obj_handle_t renc, cenc, benc; unsigned npend; };
 struct mad_queue { CRITICAL_SECTION submit_lock; struct mad_device *device; int ecl_first_list; struct mad_rp_carry *rp_carry;
@@ -451,6 +451,8 @@ static UINT64 mad_gpu_completed(struct mad_device *d) { (void)d; return 0; }
 static void mad_strict_drain(struct mad_device *d) { (void)d; }
 static void mad_capture_drain(struct mad_device *d, UINT64 f, int x) { (void)d; (void)f; (void)x; }
 static long long mad_cfg_int_pe(const char *k, long long d) { (void)k; return d; }
+static void mad_reset_wake(void) { }   /* 0.1.747 B1a: check-list-handoff-01747.py */
+static void mad_ring_park(struct mad_queue *q, struct mad_list *l) { (void)q; (void)l; }   /* 0.1.747: views only (none here) */
 ''' + definition(pe, "mad_ecl_release_list") + ecl_ex + definition(pe, "mad_ecl_run").replace("static void mad_ecl_run(", "static void mad_ecl_run_caller(") + r'''
 static struct mad_alloc A = { 7 };
 static struct mad_list store[64];
@@ -537,11 +539,18 @@ static void Sleep(unsigned ms) {
 static LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 static LONG InterlockedIncrement(volatile LONG *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
 static LONGLONG g_perf_resetwait_ticks; static LONG g_perf_resetwaits, g_perf_reset_slept;
+/* 0.1.747: the wake (B1a) is not set up here, so the ladder below is what runs (check-list-handoff-01747.py tests the wake) */
+static volatile LONG g_reset_ready;
+static void mad_reset_park(struct mad_list *l, LONG floor) { (void)l; (void)floor; }
+#define MAD_PWT_N 16
+struct mad_pwt { volatile LONG tid; volatile LONG64 ticks; volatile LONG n; char name[40]; };
+static struct mad_pwt g_prw[MAD_PWT_N]; static volatile LONG64 g_prw_other_ticks; static volatile LONG g_prw_other_n;
+static unsigned mad_pwt_slot_in(struct mad_pwt *t) { (void)t; return 0; }
 ''' + definition(pe, "mad_list_wait_idle") + r'''
 static int bad;
 #define T(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); bad = 1; } } while (0)
 static void go(long rel) { static struct mad_list l; l.inflight = 1; W = &l; now = 1000; calls = 0; release_at = rel;
-    sleeps0 = sleeps1 = 0; first_sleep1_at = -1; g_perf_resetwait_ticks = 0; mad_list_wait_idle(&l); }
+    sleeps0 = sleeps1 = 0; first_sleep1_at = -1; g_perf_resetwait_ticks = 0; mad_list_wait_idle(&l, 0); }
 int main(void) {
     go(10);    /* inside the spin */
     T(sleeps0 == 0 && sleeps1 == 0 && g_perf_reset_slept == 0 && g_perf_resetwaits == 1 && g_perf_resetwait_ticks == 10);
