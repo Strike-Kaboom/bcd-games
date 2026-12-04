@@ -23001,16 +23001,17 @@ static int mad_pso_drawn_on(void) {
     if (g_pso_drawn_set >= 0) return g_pso_drawn_set;
     AcquireSRWLockExclusive(&lk);
     if (g_pso_drawn_set < 0) {
-        int on = mad_cfg_int_pe("pso-drawn-set", 0) ? 1 : 0;   /* 0.1.719 (default 0; with pso-lazy and the shader cache): 1 = the plain graphics pipelines a session actually drew are remembered in the shader cache directory (drawn.bin, 16 bytes each, written every 30 s), and a pipeline in that set is built at creation on the game's pipeline threads instead of at its first draw: no first-draw stall for it from the second session on; 0 = every plain pipeline waits for its first draw */
-        if (on && !mad_sc_init()) { d3d12_log("[madeira-d3d12] pso-drawn-set = 1 needs the shader cache (shader-cache = 0): off\n"); on = 0; }
+        int cfg = mad_cfg_int_pe("pso-drawn-set", 0);
+        int on = cfg >= 2 ? 2 : (cfg ? 1 : 0);   /* 0.1.719 (default 0; with pso-lazy and the shader cache): 1 = the plain graphics pipelines a session actually drew are remembered in the shader cache directory (drawn.bin, 16 bytes each, written every 30 s), and a pipeline in that set is built at creation on the game's pipeline threads instead of at its first draw: no first-draw stall for it from the second session on; 2 (0.1.1003) = build every plain graphics pipeline off-thread on D3D12PsoAsync at creation while recording new keys in drawn.bin; 0 = every plain pipeline waits for its first draw */
+        if (on && !mad_sc_init()) { d3d12_log("[madeira-d3d12] pso-drawn-set = %d needs the shader cache (shader-cache = 0): off\n", on); on = 0; }
         if (on) {
             g_pds_keys = calloc(MAD_PDS_CAP, sizeof *g_pds_keys);
             if (!g_pds_keys) on = 0;
             else {
                 g_pds_cap = MAD_PDS_CAP;
                 mad_pds_load();
-                d3d12_log("[madeira-d3d12] pso-drawn-set = 1: %ld pipelines drawn by earlier sessions (%ls\\drawn.bin) are built at creation; the ones this session draws are added every 30 s\n",
-                          (long)g_pds_loaded, g_sc_dir);
+                d3d12_log("[madeira-d3d12] pso-drawn-set = %d: %ld pipelines drawn by earlier sessions (%ls\\drawn.bin) are built at creation%s; the ones this session draws are added every 30 s\n",
+                          on, (long)g_pds_loaded, g_sc_dir, on >= 2 ? " (mode 2: new plain pipelines also prebuilt on D3D12PsoAsync)" : "");
             }
         }
         MemoryBarrier();
@@ -24885,7 +24886,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
     struct mad_gps_probe *gps = mad_gps_probe_cur();   /* madeira-m5 0.1.746: the slow-creation line's split (NULL: not counted, or D3D12PsoAsync) */
     memset(&lzv, 0, sizeof lzv); memset(&lzp, 0, sizeof lzp);
     lz_on = mad_lzlib_on() && mad_pso_lazy_on() && !desc->GS.pShaderBytecode && !desc->HS.pShaderBytecode &&
-            !desc->DS.pShaderBytecode;   /* a plain pipeline: built at its first draw */
+            !desc->DS.pShaderBytecode && !(mad_pso_drawn_on() >= 2 && mad_pso_async_on() && !gps);   /* a plain pipeline: built at its first draw (or immediately on D3D12PsoAsync in mode 2) */
     ds_on = !desc->GS.pShaderBytecode && !desc->HS.pShaderBytecode && !desc->DS.pShaderBytecode && mad_pso_lazy_on() && mad_pso_drawn_on() > 0;
     {
         struct madeira_ir_loc locs[MAD_LOC_MAX]; unsigned nl = 0;
@@ -25302,6 +25303,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
             if (ds_on) {
                 mad_pso_drawn_key(p, dk_vs, dk_ps, &rp, has_vd ? &vd : NULL);
                 ds_hit = mad_pds_has(p->drawn_key);
+                if (!ds_hit && g_pso_drawn_set >= 2) { ds_hit = 1; mad_pds_add(p->drawn_key); }
                 ds_async = ds_hit && mad_pso_async_on();
             }
             /* madeira-m5 0.1.733/0.1.734 pso-lazy-libs = 2: clear deferred sentinel handles before any Metal call

@@ -18,7 +18,14 @@ def check(desc: str, ok: bool) -> None:
     print(f"PASS: {desc}")
 
 
-check("BUILD-NUMBER is >= 1001", BUILD_NUM >= 1001)
+check("BUILD-NUMBER is >= 1003", BUILD_NUM >= 1003)
+
+check(
+    "pso-drawn-set = 2 prebuilds new plain PSOs on D3D12PsoAsync without redundant lzlib drop/restore",
+    "int on = cfg >= 2 ? 2 : (cfg ? 1 : 0);" in PE
+    and "if (!ds_hit && g_pso_drawn_set >= 2) { ds_hit = 1; mad_pds_add(p->drawn_key); }" in PE
+    and "!(mad_pso_drawn_on() >= 2 && mad_pso_async_on() && !gps)" in PE,
+)
 
 check(
     "dxil-tess-max-factor-all caps >16.0f DXIL tessellation PSOs while default 0 preserves <=16.0f rule",
