@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Portions copyright 2026 sky9662: multiselect and alignment guides in the touch-control editor, from thebcd69/bcd-games pull request #69
 // Portions copyright 2026 creeper4004: colour profiles and Settings > Appearance, from thebcd69/bcd-games pull request #27; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 
 import SwiftUI
@@ -821,7 +822,7 @@ struct BCDTouchLayoutPicker: View {
 /// clear of the notch, the Dynamic Island and the home indicator.
 enum BCDTouchSafeArea {
     @MainActor static func insets() -> EdgeInsets {
-        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        let windows = UIApplication.shared.bcdAppScenes.flatMap(\.windows)
         let i = (windows.first { $0.isKeyWindow } ?? windows.first)?.safeAreaInsets ?? .zero
         return EdgeInsets(top: i.top, leading: i.left, bottom: i.bottom, trailing: i.right)
     }

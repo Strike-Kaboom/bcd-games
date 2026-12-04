@@ -8,11 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner label (macos-15 ships Xcode 26.x with much faster queue times)"
+        description: "macOS runner label (macos-26-intel / macos-15-intel bypass arm64 queue timeouts; macos-26-intel ships Xcode 26 / iOS 26 SDK)"
         required: false
-        default: "macos-15"
+        default: "macos-26-intel"
         type: choice
         options:
+          - macos-26-intel
+          - macos-15-intel
           - macos-15
           - macos-26
   # Paused while builds run on the owner's Mac (2026-10-13). To build on push
@@ -31,7 +33,7 @@ jobs:
   build:
     # madeira-m5 (2026-11-27): macos-15 bundles Xcode 26.x / iOS 26 SDK and avoids macos-26 queue timeouts.
     if: github.repository == 'Strike-Kaboom/bcd-games'
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     permissions:
       contents: read
       actions: read
@@ -171,7 +173,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wine/build-native
-          key: wine-native-v1-${{ steps.winerev.outputs.sha }}
+          key: wine-native-v1-${{ runner.arch }}-${{ steps.winerev.outputs.sha }}
 
       - name: "Build native wine (for host-side tools: widl/wrc/wmc)"
         if: steps.winenative.outputs.cache-hit != 'true'
@@ -195,7 +197,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wine/build-native
-          key: wine-native-v1-${{ steps.winerev.outputs.sha }}
+          key: wine-native-v1-${{ runner.arch }}-${{ steps.winerev.outputs.sha }}
 
       - name: Diagnose native wine tools build
         run: |
@@ -604,6 +606,7 @@ jobs:
         run: |
           python3 tests/host/check-vkd3d-hlsl-fail-dump.py
           python3 tools/patch-wine-vkd3d-hlsl-fail-dump.py wine
+          python3 tools/patch-wine-vkd3d-half-arithmetic.py wine
 
       - name: Patch wine vkd3d-shader to write a loop it cannot unroll as guarded copies (opt-in)
         run: |
@@ -624,6 +627,15 @@ jobs:
 
       - name: Patch wine wintrust code-signing root pin
         run: python3 tools/patch-wine-wintrust-root-pin.py wine
+
+      - name: Patch wine mf session to keep a renderer node without a sample allocator
+        run: python3 tools/patch-wine-mf-session-keep-node.py wine
+
+      - name: Patch wine wm_reader to read compressed samples per stream
+        run: python3 tools/patch-wine-wmreader-compressed-streams.py wine
+
+      - name: Patch wine mfplat so a d3d9 surface buffer's copy discards its contents
+        run: python3 tools/patch-wine-mfplat-d3d9-discard-copy.py wine
 
       - name: Patch wine with the 64-bit [steam-api] hook
         run: |
@@ -669,6 +681,11 @@ jobs:
         run: |
           python3 tests/host/check-avail-phys.py
           python3 tools/patch-wine-avail-phys.py wine/dlls/ntdll/unix/system.c
+
+      - name: Preserve the IOKit property string terminator (Playport 0041)
+        run: |
+          python3 tests/host/check-iokit-string.py
+          python3 tools/patch-wine-iokit-string.py wine/dlls/ntdll/unix/system.c
 
       - name: Check and patch Vulkan for 32-bit programs
         run: |
@@ -921,7 +938,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-ios
-          key: fex-ios-${{ steps.fexrev.outputs.sha }}-v3
+          key: fex-ios-${{ runner.arch }}-${{ steps.fexrev.outputs.sha }}-v3
 
       - name: Patch FEX IOS_RPM_GUARD for the system-allocator branch
         if: steps.fexcache.outputs.cache-hit != 'true'
@@ -1022,14 +1039,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: FEX/build-ios
-          key: fex-ios-${{ steps.fexrev.outputs.sha }}-v3
+          key: fex-ios-${{ runner.arch }}-${{ steps.fexrev.outputs.sha }}-v3
 
       - name: Restore FEX ARM64EC build
         id: fexeccache
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-arm64ec
-          key: fex-arm64ec-${{ steps.fexrev.outputs.sha }}-v2
+          key: fex-arm64ec-${{ runner.arch }}-${{ steps.fexrev.outputs.sha }}-v2
 
       - name: Build xtajit64.dll (FEX fixes, AVX opt-in)
         if: env.MINGW_OK == '1'
@@ -1041,14 +1058,14 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: FEX/build-arm64ec
-          key: fex-arm64ec-${{ steps.fexrev.outputs.sha }}-v2
+          key: fex-arm64ec-${{ runner.arch }}-${{ steps.fexrev.outputs.sha }}-v2
 
       - name: Restore FEX WOW64 build
         id: fexwowcache
         uses: actions/cache/restore@v4
         with:
           path: FEX/build-wow64
-          key: fex-wow64-${{ steps.fexrev.outputs.sha }}-v1
+          key: fex-wow64-${{ runner.arch }}-${{ steps.fexrev.outputs.sha }}-v1
 
       - name: Build xtajit.dll (WOW64, CPUID index fix)
         if: env.MINGW_OK == '1'
@@ -1060,7 +1077,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: FEX/build-wow64
-          key: fex-wow64-${{ steps.fexrev.outputs.sha }}-v1
+          key: fex-wow64-${{ runner.arch }}-${{ steps.fexrev.outputs.sha }}-v1
 
       - name: Restore LLVM 15.0.7 iOS build
         id: llvmcache
@@ -1069,7 +1086,7 @@ jobs:
           path: |
             toolchains/llvm-ios-build
             toolchains/llvm-project
-          key: llvm-15.0.7-ios-v2
+          key: llvm-15.0.7-ios-${{ runner.arch }}-v2
 
       - name: Build LLVM 15.0.7 for iOS (two-stage, per build/dxmt-ios/README.md)
         if: steps.llvmcache.outputs.cache-hit != 'true'
@@ -1150,7 +1167,7 @@ jobs:
           path: |
             toolchains/llvm-ios-build
             toolchains/llvm-project
-          key: llvm-15.0.7-ios-v2
+          key: llvm-15.0.7-ios-${{ runner.arch }}-v2
 
       - name: Ensure Metal compiler
         shell: bash
@@ -1240,6 +1257,8 @@ jobs:
           # night round 2026-11-11 (G2 S3; R0GHX7, HJZJ1P, 7XG9VK, WFRZ8A): the service is looked at once more after its settle and started again when it died
           python3 tests/host/check-dock-ceg-service-restart.py
           python3 tools/patch-dock-ceg-service-restart.py madeira-dock/src/scm.c || echo "::warning::Dock CEG service restart patch not applied"
+          python3 tests/host/check-dock-ceg-scm-restart.py
+          python3 tools/patch-dock-ceg-scm-restart.py madeira-dock/src/scm.c || echo "::warning::Dock CEG services.exe restart patch not applied"
           python3 tools/patch-dock-ceg-retry.py madeira-dock/src/launch.c || echo "::warning::Dock CEG retry patch not applied"
           python3 tools/patch-dock-ceg-already-prepared.py madeira-dock/src/launch.c madeira-dock/src/validation.c || echo "::warning::Dock CEG already-prepared patch not applied"
           # 2026-11-20 (a Discord request: Steam launch options): a Steam game's Launch arguments go to Valve's LaunchApp as its user arguments
@@ -1320,6 +1339,9 @@ jobs:
       - name: Patch DXMT D3D11 stuck query report
         run: python3 tools/patch-dxmt-d11-query-stuck.py
 
+      - name: Patch DXMT D3D11 event query parking
+        run: python3 tools/patch-dxmt-d11-query-park.py
+
       - name: Patch DXMT D3D9 SM3 vertex interface
         run: python3 tools/patch-dxmt-d9-sm3-vs-interface.py
 
@@ -1328,6 +1350,9 @@ jobs:
 
       - name: Patch DXMT mesh pipeline failures
         run: python3 tools/patch-dxmt-tess-pso-failed.py
+
+      - name: Patch DXMT ordinary graphics pipeline failures
+        run: python3 tools/patch-dxmt-d11-graphics-pso-failed.py
 
       - name: Patch DXMT UpdateSubresource on a staging buffer
         run: python3 tools/patch-dxmt-update-subresource-staging.py
@@ -1339,7 +1364,9 @@ jobs:
         run: python3 tools/patch-dxmt-x64-swapchain-entry.py
 
       - name: Patch DXMT texture size limits
-        run: python3 tools/patch-dxmt-texture-limit.py
+        run: |
+          python3 tools/patch-dxmt-texture-limit.py
+          python3 tools/patch-dxmt-internal-texture-limit.py
 
       - name: Patch DXMT view private references (opt-in)
         run: python3 tools/patch-dxmt-view-private-ref.py
@@ -1553,6 +1580,7 @@ jobs:
           git -C wine checkout -- dlls/ntdll/loader.c
           git -C wine checkout -- dlls/dinput   # round 669: tools/patch-wine-dinput-cdecl-callbacks.py
           git -C wine checkout -- dlls/kernelbase/file.c   # build 666: the overlapped poll (i386 farm here; arm64ec only in kernelbase-optin.dll)
+          git -C wine checkout -- dlls/winegstreamer/wm_reader.c   # 2026-11-25: tools/patch-wine-wmreader-compressed-streams.py
 
       - name: Build d3d9-dxmt.dll (DXMT Direct3D 9 for 64-bit games, arm64ec)
         continue-on-error: true
@@ -1708,7 +1736,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wine/build-arm64ec
-          key: wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
+          key: wine-arm64ec-${{ runner.arch }}-${{ steps.winerev.outputs.sha }}-v1
 
       - name: Build extra Wine DLLs for arm64ec
         continue-on-error: true
@@ -1756,12 +1784,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: wine-fresh
-          key: wine-fresh-${{ steps.winerev.outputs.sha }}-v1
+          key: wine-fresh-${{ runner.arch }}-${{ steps.winerev.outputs.sha }}-v1
 
       - name: Build the rebuilt 64-bit Wine set (env.MADEIRA_WIN64_FRESH)
         continue-on-error: true
-        env:
-          FRESH_EXCLUDE: shell32.dll
         run: bash tools/build-wine-fresh-dlls.sh "$GITHUB_WORKSPACE/wine/build-native"
 
       - name: Save the rebuilt 64-bit Wine set's build trees
@@ -1770,7 +1796,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wine-fresh
-          key: wine-fresh-${{ steps.winerev.outputs.sha }}-v1
+          key: wine-fresh-${{ runner.arch }}-${{ steps.winerev.outputs.sha }}-v1
 
       - name: Verify the rebuilt 64-bit Wine set
         run: python3 tools/check-wine-fresh-shipped.py app/Madeira
@@ -1827,7 +1853,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: wine/build-arm64ec
-          key: wine-arm64ec-${{ steps.winerev.outputs.sha }}-v1
+          key: wine-arm64ec-${{ runner.arch }}-${{ steps.winerev.outputs.sha }}-v1
 
       - name: Build stand-in DLLs (d3d10, avifil32, vulkan-1)
         continue-on-error: true
@@ -1904,7 +1930,7 @@ jobs:
           # Round 660: LEGO City Undercover's [layer-format] too (BHZRNE, 536JZ2: a 64-bit game never had the 32-bit DLLs' fix).
           # 2026-11-15 (owner's decision): the short constant buffers and 16-bit index realignment the pin compiles for i386 only, the tiny
           # fullscreen window and the opt-in fault report too (tools/patch-d3d11-src-all-arch.py, BCD_PATCHES).
-          for m in "[copy-structure-count] skipped #" "[rtv-fail] #" "[srv-getdesc] madeira-bcd #" "[query-stuck] madeira-bcd query=" "[mesh-skip] ml870 " "[update-subresource-staging] skipped #" "[swapchain-rotation] madeira-bcd: SetRotation(" "[dxmt-tex-limit] CreateTexture2D refused " "[layer-format] madeira-bcd: back buffer format " "[view-ref] madeira-bcd #" "[lsfg] madeira-bcd " "[cb-short] madeira-bcd #" "[idx-align] madeira-bcd" "[wsi-fullscreen] a fullscreen swapchain" "[fault-enc] madeira-bcd frame "; do
+          for m in "[copy-structure-count] skipped #" "[rtv-fail] #" "[srv-getdesc] madeira-bcd #" "[query-stuck] madeira-bcd query=" "[query-park] madeira-bcd: " "[mesh-skip] ml870 " "[graphics-pso-skip] " "[update-subresource-staging] skipped #" "[swapchain-rotation] madeira-bcd: SetRotation(" "[dxmt-tex-limit] CreateTexture2D refused " "[layer-format] madeira-bcd: back buffer format " "[view-ref] madeira-bcd #" "[lsfg] madeira-bcd " "[cb-short] madeira-bcd #" "[idx-align] madeira-bcd" "[wsi-fullscreen] a fullscreen swapchain" "[fault-enc] madeira-bcd frame "; do
             LC_ALL=C grep -aqF "$m" app/Madeira/arm64ec-windows/d3d11.dll && continue
             [ -f app/Madeira/arm64ec-windows/d3d11-src.dll ] && LC_ALL=C grep -aqF "$m" app/Madeira/arm64ec-windows/d3d11-src.dll && continue
             NEED="$NEED \"$m\""
@@ -2179,7 +2205,7 @@ jobs:
           MIN=$(plutil -extract MinimumOSVersion raw build-out/Madeira.xcarchive/Products/Applications/Madeira.app/Info.plist)
           python3 tools/check-availability-warnings.py --min "$MIN" build archive.log ntdll.log win32u.log
 
-      - name: Package Madeira and Madeira2 unsigned IPAs
+      - name: Package the BCD unsigned IPA
         run: python3 tools/ota-variants.py package build-out/Madeira.xcarchive/Products/Applications/Madeira.app build-out ${{ steps.bn.outputs.n }}
 
       - name: Verify open-source IPA hygiene and required extensions

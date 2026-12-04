@@ -128,7 +128,7 @@ check("bottom-up from ios_usable_va_floor, under the caller's (furniture) ceilin
 check("the request is used up once, so nothing else in this mapping sees it", "ios_image_high_band_request = 0;" in block)
 vmi = cut(src, "static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size_ptr, HANDLE shared_file,")
 s = vmi.find("ios_image_high_band_request = ios_image_high_band_wanted( nt_name, image_info, is_builtin );")
-m = vmi.find("status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type, is_builtin );")
+m = vmi.find("status = map_image_view( &view, image_info, size, limit_low, limit_high, alloc_type, is_builtin")
 e = vmi.find("ios_image_high_band_request = 0;")
 check("virtual_map_image asks (outside virtual_mutex) and clears right after map_image_view",
       0 < s < vmi.find("server_enter_uninterrupted_section( &virtual_mutex, &sigset );") < m < e)

@@ -82,7 +82,7 @@ def between(text, a, b):
 
 
 # ---- 1. source pins ------------------------------------------------------------------------------------------------------------
-check("build number is 748", build_number == "748", build_number)
+check("build number is >= 748", int(build_number) >= 748, build_number)
 check("the m5 workflow runs this check right after check-list-handoff-01747.py",
       "python3 tests/host/check-list-handoff-01747.py\n          python3 tests/host/check-pso-async-01748.py\n" in workflow)
 
@@ -175,7 +175,7 @@ check("DXIL geometry emulation: descriptors kept for D3D12PsoAsync, else built h
       in_order(fill, "if (p->gs_emu) {", "if (mad_pso_async_tess_on() && mad_pso_defer_ok() && (p->geo = malloc(sizeof *p->geo)) != NULL) {",
                "p->geo->mp = mp; p->geo->ge = ge;", "p->lazy = 1; p->device_handle = d->mtl_device;", "if (gps) gps->defer = 1;",
                "} else {", "p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);",
-               "if (!p->rps && p->gs_emu == 2) {", "p->gs_emu = 0;", "if (!p->gs_emu && !p->has_tess) {")
+               "if (!p->rps && p->gs_emu == 2) {", "p->gs_emu = 0;", "if (!p->gs_emu && !p->has_tess")
       and "if (!p->rps && !p->geo && !p->tess && !p->tess_strip && desc->GS.pShaderBytecode" in fill)
 check("DXBC tessellation / geometry (ml1083, ml1147) stay built at creation",
       "mad_tess_build(d, rs, p, desc, &rp);" in fill and "mad_gsx_build(d, rs, p, desc, &rp, 0);" in fill)

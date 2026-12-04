@@ -193,6 +193,21 @@ DEVICE_LIMIT_NONE = ([s("[device] address-map=", "increased-memory=0")]   # roun
 
 RULES = [
     {
+        "id": "steam-background-task-registration",
+        "priority": 86,
+        "lines": [],
+        "fixedIn": 732,
+        "maxBuild": 731,
+        "maxStage": 0,
+        "all": [s("[bg-download] register refused id-suffix=queue"),
+                s("[bg-download] background grace begun continued=0"),
+                s("[bg-download] background time over; pausing downloads")],
+        "none": [s("[bcd] library launch"), s("[dock-launch]"), s("[bg-download] continued-processing running")],
+        "reason": "iOS refused the Steam download task and paused the transfer. Build 732 keeps the permitted task identifiers "
+                  "with the signed app identifier. A sideloader that renames the app must also update its task identifiers.",
+        "evidence": ["steam-background-task-registration-2026-10-20 (the download before the game launch in XXTKK2, build 573)"],
+    },
+    {
         "id": "metal-layer-format-zero-x64",
         "lines": ["env.MADEIRA_D3D11_SRC = 1"],
         "priority": 0,
@@ -628,6 +643,25 @@ RULES = [
                      "tests/host/check-wow-cpu-pool.py, tests/host/check-fex-wow-threads-ctor.py (build 576)"],
     },
     {
+        "id": "pool-section-reach-clamp-image-copy",
+        "lines": ["env.MADEIRA_POOL_CLAMP_SECTIONS = 1"],
+        "priority": 4,   # after the fixedIn verdicts of older builds (thread-reap-stale-teb 2, fex-threadterm-stale-state 3), before pool-page-lost (70)
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        # Round 714 (agent S1 S53; Fallout: New Vegas PCR SE1VEF, build 712; GRID 2, Medal of Honor: Airborne, Splinter Cell: Conviction 9SSBFY, DM71HT,
+        # ZDQYB3, SV3PGW, 2QWXFW): a 32-bit image declares a section far past its copy, protecting it took EXEC from the pool pages behind it, and a later
+        # system library copy placed there could not start. The line (DNT6PK, TH5V0A, 0F04N7 played 380-651 s with it) keeps the protection in the module.
+        "all": [s("[pool-section-reach]", "NOT clamped"),
+                s("[exec-recover] pg=", "mprotect_rx=-1", "pool-rx"),
+                s("[fault_rip]", "PROTECTION_FAILURE", "entryprot=3 nowprot=3")],
+        # pool-section-reach-clamp (LIMBO) names the code-buffer variant of the same overrun
+        "none": [s("[pool-section-reach]", "clamped to the copy"), s("[av-detail] ml613", "p0=EXECUTE", "p1_in_carve=1")],
+        "reason": "A 32-bit program of the game declares a data section far larger than itself, and protecting it took away the right to run code from "
+                  "the pool pages behind it; a later system library copy was placed there and could not start. The line keeps that protection inside the module.",
+        "evidence": ["fallout-new-vegas-pcr-pool-section-reach-2026-11-24 (Send Log SE1VEF, build 712)", "9SSBFY, DM71HT, ZDQYB3, SV3PGW, 2QWXFW",
+                     "DNT6PK / TH5V0A, 0F04N7 (the line in force: played 651 s / 380 s)"],
+    },
+    {
         "id": "pool-page-lost-exec-live-module",
         "lines": [],
         "noFix": True,
@@ -691,6 +725,7 @@ RULES = [
         "id": "jit-pool-request-unanswered",
         "lines": [],
         "noFix": True,
+        "unansweredJITPoolRequest": True,
         "priority": 40,
         # Night round 2026-11-11 (A4 S3, A2 S1; Send Logs 40GTCK, K1S139, MWSY45, XBQFH4, 1Z6JQQ, YPH36Q, QA2DT6, WAEQRS, 9B60CH = 5VGNK5, E07N6M = JVFX4W,
         # W7Z1Y7, RHF21M: 25 of 769 archive starts with a JIT memory request): a debugger (StikDebug) WAS attached at the pool request and never
@@ -706,11 +741,9 @@ RULES = [
         # once the device is paired with BCD (owner 2026-11-15), and the advice says so.
         "all": [s("[jit-pool] path: debugger (attached at the pool request"), s("[jit-age] attach age=")],
         "none": [s("JIT pool ready"), s("[desktop-exit]"), s("[session] length=")],
-        "reason": "StikDebug was attached but did not answer BCD's request for JIT memory, so BCD stopped inside it. Quit BCD completely (swipe it "
-                  "away in the app switcher), open it, tap Enable JIT and start the game within half a minute: a debugger that has been attached "
-                  "for a while often goes quiet. In the logs we have it happened more on iOS 27.0 to 27.2 than on later versions. On iOS 26 or "
-                  "later, pairing this device with BCD (Settings, JIT) lets the JIT method Automatic use BCD's own helper instead, which answered "
-                  "every such request in the logs we have.",
+        "reason": "BCD stopped before it logged an answer to its last request for JIT memory. Quit BCD completely in the app switcher, "
+                  "open it, enable JIT and try again. If you use StikDebug, start the game soon after enabling JIT. "
+                  "In Settings, JIT, you can pair your device to use BCD's built-in helper with the Automatic method.",
         "evidence": ["jit-pool-request-unanswered-2026-11-07 (Send Log 40GTCK, build 634, iPhone15,4, attach age 55 s)", "K1S139, MWSY45, XBQFH4",
                      "A4.md S3, A2.md S1 (tur 2026-11-11 round)",
                      "jit-pool-request-unanswered-request-b-0bsbhx-2026-11-12, jit-pool-request-unanswered-after-pool-ztfrz9-2026-11-14 (round 660 M033, M138)"],
@@ -725,9 +758,10 @@ RULES = [
         # healthy sessions print "Debugger detached." a few milliseconds after "Detaching debugger...".
         "all": [s("BRK suspension lasted"), s("Detaching debugger...")],
         "none": [s("Debugger detached."), s("[session] length=")],
-        "reason": "StikDebug did not answer BCD's request to let go of the game (the last step of starting it), so BCD stopped inside it. Quit BCD "
-                  "completely (swipe it away in the app switcher), open it, tap Enable JIT and start the game within half a minute.",
-        "evidence": ["jit-detach-unanswered-2026-11-06 (Send Log 7M3WFB, build 634, iPad13,4)", "A4.md S3"],
+        "reason": "The last recorded startup step is BCD asking the debugger to detach. If the app is still waiting there, close it "
+                  "in the app switcher, reopen it, enable JIT and capture the result of the next launch.",
+        "evidence": ["jit-detach-unanswered-2026-11-06 (Send Log 7M3WFB, build 634, iPad13,4)",
+                     "CSB972 (build 721, built-in JIT helper)", "A4.md S3"],
     },
     {
         "id": "jit-pool-brk-no-debugger",
@@ -927,6 +961,64 @@ RULES = [
                      "pro-evolution-soccer-2013-smc-loop-2026-10-22 (DAN35T, build 580: no [store-noalias] line)"],
     },
     {
+        "id": "untracked-page-write-recovery",
+        "lines": [],
+        "fixedIn": 724,
+        "priority": 83,
+        "all": [s("[wr-strip]", "wine_want=-1", "HOST STRIPPED WRITE", since_launch=True)],
+        "reason": "Wine did not track the faulting page. Build 724 keeps its protection and reports the original "
+                  "access violation. Send the new log if the program still stops.",
+        "evidence": ["dead-or-alive-untracked-write-page-2026-11-30 (Send Log RP7CZZ, build 721)"],
+    },
+    {
+        "id": "arm64ec-null-target-global-diagnostic",
+        "lines": [],
+        "fixedIn": 724,
+        "priority": 88,
+        "all": [s("[nullfp-probe] tgt-global rva=0x7fe78", "mod=ntdll.dll", "lr_rva=0x602e4",
+                  since_launch=True)],
+        "reason": "The diagnostic read a different ARM64EC caller global than the register pair indicated. "
+                  "Build 724 checks the actual instruction pair. Send a fresh log of the same stop.",
+        "evidence": ["mafia-null-target-global-2026-11-30 (Send Log GMSNZ4, build 721)",
+                     "tests/host/check-mach-exc-safe-reads.py"],
+    },
+    {
+        "id": "saoif-protection-export-name-read",
+        "lines": [],
+        "fixedIn": 724,
+        "priority": 9,
+        "all": [s("SAOIF.exe"), s("ios_pe_module_name+0x80"), s("set_vprot"), s("[vm-fault-wait]")],
+        "reason": "The Wine address-space thread tried to read an unavailable DLL export name during a protection change. "
+                  "From build 724, that path uses bounded reads and can continue without the name.",
+        "evidence": ["saoif-protection-export-name-read-2026-11-30 (Send Log HRS52D, build 721)",
+                     "M2VEEB (same upload bytes as HC772W) and V17BXG (same upload bytes as ZR0035)"],
+    },
+    {
+        "id": "explorer-shell32-navpane-null-close",
+        "lines": ["env.MADEIRA_SHELL32_NAVPANE = 1"],
+        "priority": 10,
+        "noRetry": True,
+        # The bundled ARM64 shell32 reads the missing pane pointer in navpane_wndproc's WM_DESTROY case.
+        "all": [s("[mach_exc] pc PE: shell32.dll+0x2c9f0"),
+                s("[ec-fault-regs]", "x0=0x0 "), s("explorer.exe")],
+        "none": [s("[shell32-navpane] linked native ARM64 guard")],
+        "reason": "An Explorer folder window closed after its navigation pane failed to open. The native shell32 option guards that close.",
+        "evidence": ["explorer-shell32-navpane-null-close-2026-11-30 (Send Log A3F5WX, build 721)", "5BYE3Y and 6WEC3B"],
+    },
+    {
+        "id": "ntprotect-bass-armed-page-host-store",
+        "lines": [],
+        "noFix": True,
+        "priority": 4,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module bass.dll (bass.dll-7370eade09a6ce58)", since_launch=True),
+                s("[mach_exc] sym", "NtProtectVirtualMemory+0x78c", since_launch=True),
+                s("[store-noalias]", "insn=0xb90002e8", "prot=1 max=3", since_launch=True)],
+        "none": [s("[ntprotect-early] ml668", since_launch=True)],
+        "reason": "A later BCD protection call tried to write its result to an already read-only BASS library page. BCD still needs to handle this output write while keeping the library's memory protection.",
+        "evidence": ["ntprotect-bass-armed-page-host-store-2026-11-29 (Send Log 8QVEA9, build 721; also 7M0G5Q)"],
+    },
+    {
         "id": "wow-rwx-plain-host-store",
         # Round 668 (G2 S7; FTL MYQWVW, build 659, BASS.dll): the engine fix is in: NtProtectVirtualMemory writes an out-parameter that lies
         # inside the range it changes before the change ("[ntprotect-early] ml668"; tests/host/check-ntprotect-early-store.py). The rule names it.
@@ -942,11 +1034,27 @@ RULES = [
         # this page is unproved; with the engine fix (a fault-safe store of the three out-parameters) the rule becomes fixedIn.
         "all": [s("[mach_exc] sym", "NtProtectVirtualMemory"),
                 s("[store-noalias]", "prot=1 max=3", "exec-downgraded page that never got dual-mapped")],
-        "none": [s("[ntprotect-early] ml668")],
+        # The later BASS store on 724 is already diagnosed by ntprotect-bass-armed-page-host-store.
+        "none": [s("[ntprotect-early] ml668"), s("[mach_exc] sym", "NtProtectVirtualMemory+0x78c", since_launch=True)],
         "reason": "The game changes the protection of a page that also holds the place it asked BCD to write the old protection to, and BCD's own "
                   "store faulted. Fixed from build 668: update BCD.",
         "evidence": ["peggle-deluxe-ntprotect-host-store-2026-11-09 (Send Log METSK8, build 634)", "peggle-deluxe-srw-hang-2026-11-07 (SF5ZDS: the same fault, then the lock hang)",
                      "ftl-ntprotect-host-store-2026-11-16 (Send Log MYQWVW, build 659)", "tests/host/check-ntprotect-early-store.py"],
+    },
+    {
+        "id": "ori-wow-atomic-smc-loop",
+        "lines": ["env.MADEIRA_WOW_RWX_PLAIN = 1"],
+        "priority": 15,
+        "whenPlayed": True,
+        "all": [s("[session-log] Steam game ori.exe:", since_launch=True),
+                s("[wow-rwx] ml1279 MADEIRA_WOW_RWX_PLAIN=(unset)", since_launch=True),
+                s("[swp-emul]", "REFUSING unaligned atomic", "insn=0xb8e48304", since_launch=True),
+                s("Handled self-modifying code: pc:", count=256, since_launch=True)],
+        "none": [s("[session] length=", since_launch=True)],
+        "reason": "Ori's launch trace repeats a fault after an unaligned atomic write. Build 725 limits the repeated log output. "
+                  "Try the plain memory option for this game to check whether the write can complete.",
+        "evidence": ["ori-wow-atomic-smc-loop-2026-12-02 (Send Log 45EDWN, build 724)",
+                     "overcooked-2-unaligned-swap-smc-loop-2026-10-31 (FFTMY3, build 623)"],
     },
     {
         "id": "wow-rwx-plain-unaligned-atomic",
@@ -998,6 +1106,22 @@ RULES = [
                      "G5HGVV, ND8YNB (Injustice, build 574)",
                      "FEX WOW64 Module.cpp ml950 (X87ReducedPrecision on for 32-bit guests)",
                      "tests/host/check-x87-int64-diag.py (build 578)"],
+    },
+    {
+        "id": "trails-demo-empty-display-path",
+        "lines": ["env.MADEIRA_VDCFG_PATH = 1"],
+        "priority": 20,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "session": "dock",
+        "all": [s("[phase] spawn:", "sora_1st.exe", since_launch=True),
+                s("[vdcfg] QueryDisplayConfig", "-> 0, 0 paths 0 modes", since_launch=True),
+                s("[present-fx]", "the game draws 1x1", since_launch=True),
+                s("[rwx-fault]", "rva 0x55dd40", since_launch=True),
+                s("[av-detail]", "p0=READ p1=0x10 ", since_launch=True)],
+        "none": [s("[vdcfg] QueryDisplayConfig", "-> 0, 1 paths 2 modes", since_launch=True)],
+        "reason": "The Trails in the Sky demo drew a one-pixel window after receiving no display paths. BCD can try supplying its virtual display path for this game.",
+        "evidence": ["trails-demo-empty-display-path-2026-11-29 (Send Log 5H02DN, build 712)", "tests/host/check-vdcfg-path.py"],
     },
     {
         "id": "vdcfg-virtual-path",
@@ -1293,6 +1417,23 @@ RULES = [
         "evidence": ["we-steal-from-old-people-gc-failfast-2026-11-22 (Send Log CYQVB9, build 686)"],
     },
     {
+        "id": "goals-coreclr-image-store",
+        "lines": ["env.MADEIRA_X64_IMAGE_NOCOPY = 1"],
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[session-log] Steam game GOALS.exe:", since_launch=True),
+                s("[jit-pool] image", "(singlefilehost.exe)", since_launch=True),
+                s("[madeira-env] game DOTNET_GCRegionRange=400000000", since_launch=True),
+                s("[wr-strip-declined]", "COMMITTED READ EXEC", since_launch=True),
+                s("Unhandled JIT SIGBUS", since_launch=True),
+                s("Failed to load System.Private.CoreLib.dll", "0x800701E7", since_launch=True)],
+        "none": [s("[madeira-env] game MADEIRA_X64_IMAGE_NOCOPY=", since_launch=True)],
+        "reason": "GOALS reaches .NET's initialization and then faults writing to a page of its pool-copied executable. Try keeping the "
+                  "game's x64 image in its original mapping alongside the existing .NET settings.",
+        "evidence": ["goals-coreclr-image-store-2026-12-02 (Send Log 0WEPG4, build 724)", "RFB4JV (another build 724 launch)",
+                     "tests/host/check-x64-image-nocopy.py"],
+    },
+    {
         "id": "dxmt-copy-structure-count-null",
         "lines": ["env.MADEIRA_D3D11_SRC = 1"],
         "priority": 8,
@@ -1345,6 +1486,32 @@ RULES = [
         "reason": "The game's graphics library asked the swap chain for its rotation and BCD's Direct3D 11 ended the game instead of answering. "
                   "From build 652 BCD's source-built Direct3D 11 answers it; the line gives this game that one.",
         "evidence": ["wesnoth-d3d11-swapchain-rotation-2026-11-10 (Send Log CF2N9T, build 634)", "tests/host/check-dxmt-d11-swapchain-rotation.py (build 652)"],
+    },
+    {
+        "id": "samson-dxil-geometry-object-library",
+        "lines": ["dxil-gs-object-library = 1"],
+        "priority": 14,
+        "whenPlayed": True,
+        "all": [s("CJSteam-Win64-Shipping.exe", since_launch=True),
+                s("VS(gs): converted library has no function 'VoxelizeVS'", since_launch=True),
+                s("geometry pipeline: conversion incomplete", "gs 'VoxelizeGS'", "stage-in 1", since_launch=True)],
+        "reason": "Samson's voxel geometry pass could not find the ordinary vertex entry in its converted library. Try linking the "
+                  "object entry through the mesh pipeline.",
+        "evidence": ["samson-dxil-geometry-object-library-2026-12-02 (Send Log NS2EQE, build 724)", "tests/host/check-dxil-gs-object-library.py"],
+    },
+    {
+        "id": "dxmt-internal-2d-texture-limit",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 3,
+        "all": [s("[mtl-tex-fail]", "refused 4294967295x4294967295x1", since_launch=True),
+                s("[mem-census]", "LIVE=17592186011648MB", "METAL currentAllocatedSize=0MB", since_launch=True),
+                s("[madeira-env] game MADEIRA_D3D11_SRC=1", since_launch=True)],
+        "reason": "The graphics layer received invalid 2D texture dimensions and counted capacity Metal had refused to allocate. "
+                  "Build 725 rejects oversized internal 2D requests and records actual successful allocations. The game's later assertion "
+                  "needs a fresh trace if it recurs.",
+        "evidence": ["snowrunner-invalid-internal-texture-2026-12-02 (Send Log 8SH3TA, build 721)",
+                     "tests/host/check-dxmt-internal-texture-limit.py"],
     },
     {
         "id": "metal-texture-descriptor-too-large",
@@ -1457,6 +1624,40 @@ RULES = [
         "reason": "The game's engine insists that Direct3D 12 offers a pipeline library and stopped when the answer had no such bit; the line "
                   "makes BCD report it.",
         "evidence": ["hitman-woa-shader-cache-library-2026-11-20 (Send Logs HSDEZ5, RND15C, build 682)"],
+    },
+    {
+        "id": "f1-2020-d3d12-make-resident-spin",
+        "lines": ["d3d12-make-resident = 1"],
+        "priority": 9,
+        "noRetry": True,
+        "outcomes": ["hung", "crashed", "exited-early"],
+        # Round 722: in the 721 DLL, +0x67454 is the MakeResident stub. The F1 caller
+        # dominates the cross-ABI calls and records zero frames in both sessions.
+        "all": [s("[build] v0.1.721 (721)"),
+                s("[madeira-d3d12] unimplemented: ID3D12Device10::MakeResident", since_launch=True),
+                s("[spin]", "of the sampled calls for", "go to d3d12.dll+0x67454", since_launch=True),
+                s("[spin]", "return addresses on the x86 stack", "f1_2020_dx12.exe+", since_launch=True),
+                s("[session] length=", "play=0s frames=0", "game=F1 2020", since_launch=True)],
+        "none": [s("[madeira-d3d12] d3d12-make-resident = 1", since_launch=True),
+                 s("[game-cfg]", "d3d12-make-resident=1", since_launch=True)],
+        "reason": "F1 2020 kept calling the unavailable MakeResident function before it drew a frame. BCD can try acknowledging already-backed resources.",
+        "evidence": ["f1-2020-d3d12-make-resident-spin-2026-11-29 (Send Log 630608, build 721)",
+                     "SXQMCV and 237P58 (one later session)"],
+    },
+    {
+        "id": "cyberpunk-d3d12-pipeline-library-spin",
+        "lines": ["d3d12-pipeline-library = 1"],
+        "priority": 9,
+        "noRetry": True,
+        "outcomes": ["crashed", "hung", "exited-early"],
+        # Round 722 (NGRYNG, match 920RVF): the sampled call address in the 721 DLL resolves to CreatePipelineLibrary.
+        "all": [s("[madeira-d3d12] unimplemented: ID3D12Device10::CreatePipelineLibrary", since_launch=True),
+                s("[spin]", "d3d12.dll+0x5518c", since_launch=True),
+                s("[session] length=", "play=0s frames=0", "game=Cyberpunk 2077", since_launch=True)],
+        "none": [s("[madeira-d3d12] d3d12-pipeline-library = 1", since_launch=True),
+                 s("[game-cfg]", "d3d12-pipeline-library=1", since_launch=True)],
+        "reason": "The game kept calling CreatePipelineLibrary before it drew a frame. BCD can try the optional pipeline library.",
+        "evidence": ["cyberpunk-d3d12-pipeline-library-spin-2026-11-29 (Send Log NGRYNG, build 721)", "920RVF, identical session"],
     },
     {
         "id": "d3d12-pipeline-library-fatal",
@@ -1686,8 +1887,10 @@ RULES = [
         "none": [s("[oversize] ml1298 unhinted reserve of", "real "), s("[oversize] vres r663 unhinted reserve of", "real "),
                  s("[game-cfg]", "oversize-reserve=1")],
         "reason": "The game's memory allocator reserves 256 GB of address space in one piece, which this device's address map cannot hold, and the game "
-                  "stops at start. The lines give it a real part of that reservation. An experiment: not tried on this game yet.",
-        "evidence": ["digimon-time-stranger-256gib-2026-11-17 (Send Logs 9MQGJC, DWXQQW, build 665)", "tests/host/check-oversize-reserve.py"],
+                  "stops at start. The lines give it a real part of that reservation. A later launch got past the reservation and stopped "
+                  "at the game's memory or disk space dialog.",
+        "evidence": ["digimon-time-stranger-256gib-2026-11-17 (Send Logs 9MQGJC, DWXQQW, build 665)",
+                     "9P899Z and SYNZMZ (build 724)", "tests/host/check-oversize-reserve.py"],
     },
     {
         "id": "ue5-reserve-served-in-part",
@@ -1796,7 +1999,7 @@ RULES = [
         "lines": ["env.MADEIRA_GUARD_NEIGHBOUR_PASS = 1"],
         "priority": 12,
         "noRetry": True,
-        "outcomes": ["crashed"],
+        "outcomes": ["crashed", "exited-early"],
         # Round 707 (agent M4 S7; Half-Life 2 J17QEB, JSJ8EP, build 665, iPad15,7; round 660's C6Z5YZ, FKB2GS, SXSYQN): a commit lands beside a
         # committed guard page in the same 16 KB host page (vprot4=23,31,27,27), the host page is PROT_NONE and the game's first store into the
         # commit raises STATUS_GUARD_PAGE_VIOLATION (0x80000001), 7-9 s in. The line (build 708) lets a store to a committed page with no guard of
@@ -1805,7 +2008,8 @@ RULES = [
         "none": [s("[madeira-env] game MADEIRA_GUARD_NEIGHBOUR_PASS="), s("[guard-neighbour]")],
         "reason": "A new memory region was placed next to a protected page of the game's own, and BCD treated the game's first write into the new "
                   "region as touching the protected page, which stopped the game within seconds. The line lets such a write through.",
-        "evidence": ["half-life-2-guard-neighbour-2026-11-20 (Send Logs J17QEB, JSJ8EP, build 665)"],
+        "evidence": ["half-life-2-guard-neighbour-2026-11-20 (Send Logs J17QEB, JSJ8EP, build 665)",
+                     "half-life-2-update-guard-neighbour-2026-11-29 (Send Log 1V7G09, build 721, Dock early exit)"],
     },
     {
         "id": "dock-game-scm",
@@ -1881,6 +2085,33 @@ RULES = [
                      "tests/host/check-tiny-window.py (build 578)"],
     },
     {
+        "id": "tape-to-tape-gameassembly-pool-exhaustion",
+        "lines": ["env.MADEIRA_X64_IMAGE_NOCOPY = 1"],
+        "priority": 2,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[jit-pool] image", "UnityPlayer.dll", since_launch=True),
+                s("[jit-pool] image", "GameAssembly.dll", since_launch=True),
+                s("[jit-pool] EXHAUSTED (image", since_launch=True),
+                s("[session]", "play=0s frames=0", "game=Tape to Tape", since_launch=True)],
+        "none": [s("[madeira-env] game MADEIRA_X64_IMAGE_NOCOPY=1", since_launch=True)],
+        "reason": "Tape to Tape's startup filled the JIT pool after translating large Unity images. BCD can try leaving compatible pure x64 images in their original mappings to reduce memory use.",
+        "evidence": ["tape-to-tape-gameassembly-pool-exhaustion-2026-11-29 (Send Logs 5EHSCY and JQECF2, build 712)"],
+    },
+    {
+        "id": "spyro-image-and-code-pool-exhaustion",
+        "lines": ["env.MADEIRA_X64_IMAGE_NOCOPY = 1"],
+        "priority": 2,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[jit-pool] image", "Falcon-Win64-Shipping.exe", since_launch=True),
+                s("[code-buffer]", "EXEC ALLOC FAILED even at 0x100000", "JIT pool exhausted", since_launch=True),
+                s("[session]", "play=0s frames=0", "game=Spyro", since_launch=True)],
+        "none": [s("[madeira-env] game MADEIRA_X64_IMAGE_NOCOPY=1", since_launch=True)],
+        "reason": "Spyro's startup could not fit more translated code after copying the game executable into the JIT pool. BCD can try leaving compatible x64 images in their original mapping to free space.",
+        "evidence": ["spyro-image-and-code-pool-exhaustion-2026-11-29 (Send Log P8YYY4, build 721)"],
+    },
+    {
         "id": "x64-image-nocopy",
         "lines": ["env.MADEIRA_X64_IMAGE_NOCOPY = 1"],
         "priority": 10,
@@ -1937,6 +2168,34 @@ RULES = [
                   "the line makes the loader use Wine's.",
         "evidence": ["hitman-contracts-msvcrt-2026-11-02 (Send Log 8JPXPD, build 626; DDFJM7, KBBQJK)",
                      "guacamelee-msvcrt-2026-10-31 (Send Log KKBJNY, build 625; 0P65SX, DNWRXA)", "tests/host/check-app-dll-shadow.py"],
+    },
+    {
+        "id": "gta-iv-system-vcrt-entry-invalid",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[phase] spawn:", "PlayGTAIV.exe", since_launch=True),
+                s("[x64-image]", "system32", "vcruntime140.dll", since_launch=True),
+                s("ILL diag: insn_stream", "[00785a4d]", since_launch=True)],
+        "any": [s('"MSVCP140.dll" failed to initialize', since_launch=True),
+                s('"msvcp140.dll" failed to initialize', since_launch=True)],
+        "reason": "The GTA IV launcher reached an invalid entry while loading the system C++ runtime. A loader trace of the entry target is needed to fix it.",
+        "evidence": ["gta-iv-system-vcrt-entry-invalid-2026-11-29 (Send Log G9HBQF and S0K1KY, build 712)"],
+    },
+    {
+        "id": "gta-enhanced-system-vcrt-entry-invalid",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[phase] spawn:", "GTAVEnhanced", "PlayGTAV.exe", since_launch=True),
+                s("[x64-image]", "system32", "vcruntime140.dll", since_launch=True),
+                s("ILL diag: insn_stream", "[00785a4d]", since_launch=True)],
+        "any": [s('"MSVCP140.dll" failed to initialize', since_launch=True),
+                s('"msvcp140.dll" failed to initialize', since_launch=True)],
+        "reason": "The GTA V Enhanced launcher used the system runtime and reached invalid code while loading the C++ library. Reproducing the loader's entry target is needed to fix this startup failure.",
+        "evidence": ["gta-enhanced-system-vcrt-entry-invalid-2026-11-29 (Send Log D1TZYA, build 721)"],
     },
     {
         "id": "app-dll-shadow-vcruntime",
@@ -2035,6 +2294,35 @@ RULES = [
         "none": [s("MADEIRA_OPTIN_DLLS: tbs.dll -> tbs-optin.dll")],
         "reason": "The game's native plugin imports tbs.dll, which BCD does not ship for every game; the line gives this game Wine's tbs.",
         "evidence": ["football-manager-27-tbs-plugin-2026-10-31 (Send Log ANXA7R, build 623)"],
+    },
+    {
+        "id": "msi-custom-action-worker-width",
+        "lines": ["env.MADEIRA_MSIEXEC_DUAL_ARCH = 1"],
+        "priority": 9,
+        "noRetry": True,
+        "all": [s("[msiexec64]", "-> i386 msiexec: linked"),
+                s("NtCreateUserProcess: image=", "syswow64", "msiexec.exe", "-Embedding"),
+                s("NtCreateUserProcess: image=", "system32", "msiexec.exe", "-Embedding"),
+                s("msica_", "_32"), s("custom_action_server Failed to create custom action server pipe: 231")],
+        "none": [s("[msiexec-dual] system32 is ARM64EC")],
+        "reason": "Both MSI custom-action workers started as 32-bit and tried to use the same pipe. "
+                  "BCD can try separate 64-bit and 32-bit workers for this installer.",
+        "evidence": ["cities-skylines-msi-custom-action-worker-2026-11-30 (Send Log HYMGPR, build 721)",
+                     "08MKD8 (same session)"],
+    },
+    {
+        "id": "crimson-desert-executable-tbs-import",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = tbs"],
+        "priority": 9,
+        "noRetry": True,
+        "maxStage": 2,
+        # NRTF9K: the game's main executable stops on its tbs.dll import. The shipped Wine
+        # DLL handles the normal API with TPM_NOT_FOUND. This trace needs no additional DLLs.
+        "all": [s("err:module:import_dll Library tbs.dll (which is needed by", 'CrimsonDesert.exe") not found'),
+                s("loader_init Importing dlls for", 'CrimsonDesert.exe" failed, status c0000135')],
+        "none": [s("MADEIRA_OPTIN_DLLS: tbs.dll -> tbs-optin.dll")],
+        "reason": "Crimson Desert stopped while importing tbs.dll. The line makes Wine's optional tbs.dll available for this game.",
+        "evidence": ["crimson-desert-executable-tbs-import-2026-11-30 (Send Log NRTF9K, build 721)"],
     },
     {
         "id": "sfc-tbs-dll-optin",
@@ -2384,6 +2672,30 @@ RULES = [
                      "tests/host/check-spawn-swap.py (build 598)"],
     },
     {
+        "id": "deltarune-neighbor-exe-window-probe",
+        "lines": [],
+        "fixedIn": 724,
+        "priority": 89,
+        "all": [s("[bcd] library launch DELTARUNE:", since_launch=True),
+                s("[exe-window] P5R.exe is a fixed-base image", since_launch=True)],
+        "reason": "The preliminary executable-window probe included a neighboring Steam game. On build 724 the "
+                  "Dock measures only the selected installation. The later failure to open a second DELTARUNE "
+                  "process needs its own launch trace.",
+        "evidence": ["deltarune-neighbor-exe-window-2026-11-30 (Send Log JDM65A, build 721)"],
+    },
+    {
+        "id": "marvel-tokon-fixed-address-outside-ios",
+        "lines": [],
+        "noFix": True,
+        "priority": 4,
+        "all": [s("failed to create main module", "MTFSSteam-Win64-Shipping", "c0000018", since_launch=True),
+                s("ml985: preferred base 0x7ff7a56c0000+", "REFUSED", "charact=0x23", since_launch=True)],
+        "reason": "This executable must load at an address above the device's usable range. The executable-window size affects the "
+                  "lower reserved window and cannot place this version at its required address.",
+        "evidence": ["marvel-tokon-fixed-address-outside-ios-2026-12-02 (Send Log X2A0SF, build 721)",
+                     "GTRP2V (the numbered executable gives the same result with an enlarged window)"],
+    },
+    {
         "id": "exe-window-fixed-base",
         "lines": ["exe-window-mb = 512"],
         "priority": 6,
@@ -2420,6 +2732,7 @@ RULES = [
                  # doubled, as debugstr_w writes them); a game's program is never run from %TEMP%.
                  s("failed to create main module", "\\\\Temp\\\\"),
                  s("failed to create main module", "infinst.exe"),
+                 s("ml985: preferred base 0x7ff7a56c0000+", "REFUSED", "charact=0x23", since_launch=True),
                  # Round 624 (SMALL-SPECS 12, Assassin's Creed Rogue 9YFA28): the window was not held at all; exe-window-not-held says so.
                  s("ml1034: could NOT reserve the executable window"),
                  # Round 669 (A S9; Hogwarts Legacy 6EW662, EAQKAS): the game's file already asked for the window and iOS refused it
@@ -2501,6 +2814,22 @@ RULES = [
         "reason": "The game's own start-up check said it needs AVX (\"Please check the system requirements. (AVX)\"). The line reports "
                   "AVX and AVX2 to the game; the emulator then emulates them, which is slower.",
         "evidence": ["yakuza-6-cpu-check-avx-2026-10-29 (Send Log QQ0BEX, build 622: qcpuchk.dll's check, then ExitProcess(0))", "like-a-dragon-8-cpu-check-avx-2026-10-30 (Send Log J1RKPB, build 623)"],
+    },
+    {
+        "id": "doa4-rexruntime-avx-disabled",
+        "lines": ["env.MADEIRA_FEX_AVX = 1"],
+        "priority": 16,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        # Round 722 (JAY8RR and 9YNHTR): C5 F8 29 is VMOVAPS, a supported AVX instruction. Both starts had AVX off.
+        "all": [s("[bcd] library launch", "dead_or_alive_4.exe:", "avx=0", since_launch=True),
+                s("[entry-fail]", "invalid instruction (hlt thunk)", "rexruntime.dll+0x44b23", since_launch=True),
+                s("[entry-fail]", "+0..+15: c5 f8 29 b5", since_launch=True)],
+        "none": [s("[fex-avx] AVX and AVX2 reported and emulated", since_launch=True)],
+        "reason": "The game's runtime tried to execute an AVX instruction during startup while AVX was disabled. "
+                  "BCD can try enabling its AVX emulation for this game.",
+        "evidence": ["doa4-rexruntime-avx-disabled-2026-11-29 (Send Log JAY8RR, build 721)",
+                     "9YNHTR, build 682, same invalid entry with AVX off"],
     },
     {
         "id": "fex-avx-on",
@@ -2723,6 +3052,22 @@ RULES = [
                   "fails as a placeholder whose draws are skipped.",
         "evidence": ["tlou1-ps-unsupported-instruction-2026-11-08 (the owner's start of tlou-i-l.exe, build 645, iPhone18,2)",
                      "the owner's second start of 18:09, the same shader and stop"],
+    },
+    {
+        "id": "tlou1-area-layout-unsupported-version",
+        "lines": [],
+        "noFix": True,
+        "evaluateWhenRan": True,
+        "priority": 2,
+        # Round 722 (ZJ1SJ5, 721): mode 3 refused to patch an unrecognized executable and retained its one GiB layout.
+        # KRXF41 (724) drew thousands of frames before hitting that same terminal check.
+        "all": [s("[madeira-env] game MADEIRA_BIG_HINT_EXACT=3", since_launch=True),
+                s("[big-hint] r646 SLOTS left at 1 GB", "another exe or version", since_launch=True),
+                s("[big-hint] r644 OUT OF ROOM: the game asked for slot 32", "whole slot of 1024 MB", since_launch=True)],
+        "reason": "This version of the game uses a different memory layout. BCD kept the original layout and then ran out of "
+                  "room while loading. The smaller-slot setting is already enabled and needs support for this executable.",
+        "evidence": ["tlou1-area-layout-unsupported-version-2026-11-29 (Send Log ZJ1SJ5, build 721)",
+                     "tlou1-slot-limit-after-rendering-2026-12-02 (Send Log KRXF41, build 724)"],
     },
     {
         "id": "tlou1-area-out-of-room",
@@ -2962,13 +3307,30 @@ RULES = [
                      "the owner's second start of 14:52, the same stop"],
     },
     {
+        "id": "titanfall2-small-main-preferred-base",
+        "lines": ["env.MADEIRA_EXE_WINDOW_SMALL_MAIN = titanfall2.exe"],
+        "priority": 5,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[main-exe] open_dll_file", "Titanfall2.exe", since_launch=True),
+                s("NOT releasing the window for 0x140000000+0x1b4000", "under the 64MB floor", since_launch=True),
+                s("preferred base 0x140000000+0x1b3000 REFUSED", "status=0xc0000018", since_launch=True),
+                s("[fault_rip]", "addr=0x140016e10", "entryprot=0 nowprot=0 region=0x140000000+", since_launch=True)],
+        "none": [s("[exe-window]", "is an opted-in small main executable", since_launch=True)],
+        "reason": "This Titanfall 2 executable was relocated and then tried to read its original image address. This option lets the "
+                  "named main executable try its preferred address.",
+        "evidence": ["titanfall2-small-main-preferred-base-2026-12-02 (Send Log G0SE7H, build 724)", "tests/host/check-fixed-base-guard.py"],
+    },
+    {
         "id": "d3d12-fl-12-1",
         "lines": ["d3d12-fl-12-1 = 1"],
         "priority": 10,
         # No "api": a game refused at device creation never opens a command queue.
-        "all": [s("[madeira-d3d12] feature level 0xc100 refused")],
+        "all": [s("[madeira-d3d12] feature level 0xc100 refused", since_launch=True)],
+        "none": [s("[madeira-d3d12] command queue: type", since_launch=True)],
         "reason": "The game asks for Direct3D feature level 12_1; the line claims it.",
-        "evidence": ["HANDOFF: Microsoft Flight Simulator 2024 538/540"],
+        "evidence": ["HANDOFF: Microsoft Flight Simulator 2024 538/540",
+                     "tlou1-feature-level-probe-rendered-2026-12-02 (G34MGQ: a successful 12_0 fallback)"],
     },
     {
         "id": "ec-hook-trace-off",
@@ -3033,23 +3395,19 @@ RULES = [
         # pass finds the ring too short: the pacing line reads "client wrote 93.8 %", "device short ... in 468 of 468 passes (largest pass 1024 frames); ring
         # 0..960 frames". The sound runs 6 % slow with a gap in every pass ("scratchy"). From build 652 the audio driver sees two such windows in a row and asks
         # iOS for a 5 ms IO buffer ("[ios_audio] ml2300", "[audio] io buffer asked"); the game's own audio IO buffer key did the same from the start of the session
-        # (Dead Rising, Mewgenics: passes of 240-256 frames). Each signal is the pacing line's own pair "largest pass N frames); ring 0..R frames": a queue
-        # that never reaches a whole pass. Two such lines (20 s) are the session's own signature, so a stream that was healthy after iOS shrank its passes
-        # (a Counter-Strike 2 log) but showed the failure first is also named. A 652 log carries "ml2300" (or the key's own "[audio] io buffer asked") and is left alone.
-        "all": [s("[ios_audio] ml1230 pacing", "client wrote")],
-        "any": [s("[ios_audio] ml1230 pacing", "(largest pass 1024 frames); ring 0..960 frames", count=2),
-                s("[ios_audio] ml1230 pacing", "(largest pass 1115 frames); ring 0..960 frames", count=2),
-                s("[ios_audio] ml1230 pacing", "(largest pass 941 frames); ring 0..882 frames", count=2),
-                s("[ios_audio] ml1230 pacing", "(largest pass 4096 frames); ring 0..1440 frames", count=2),
-                s("[ios_audio] ml1230 pacing", "(largest pass 4096 frames); ring 0..960 frames", count=2),
-                s("[ios_audio] ml1230 pacing", "(largest pass 1024 frames); ring 0..768 frames", count=2)],
+        # (Dead Rising, Mewgenics: passes of 240-256 frames). 9D84M1 (724): an occasional short pass
+        # at a background transition already fit the old capacity-only text. Check the pacing numbers
+        # for two consecutive windows of the same stream before explaining a sustained problem.
+        "requiresRepeatedShortAudioPasses": True,
+        "all": [s("[ios_audio] ml1230 pacing", "client wrote", since_launch=True)],
         # Round 668 (G1, merge N022): from build 668 the driver names Wine's spatial-audio bed (more than 8 channels, which it leaves alone by
         # design) with "ml2304"; its pacing line has the same words, so Days Gone (4N2KES, MTNBQ0) was scored a failed fix.
         "none": [s("[ios_audio] ml2300"), s("[audio] io buffer asked"), s("[ios_audio] ml2304")],
-        "reason": "The game keeps less audio queued than iOS takes in one go, so every audio pass had a gap and the sound ran slow and scratchy; "
+        "reason": "The game kept less audio queued than iOS takes in one go, so most audio passes had gaps and the sound could run slow or scratchy; "
                   "from build 652 BCD asks iOS for a smaller audio buffer when it sees that. Update BCD.",
         "evidence": ["quake-ii A3ZNFE (build 627), H1SBJJ (647), PTMY3S (630): 93.5-93.8 % written, short in 468 of 468 passes, ring 0..960",
                      "resonance A82ECP (build 630): 86 %, passes of 1115 frames", "counter-strike-2 4VVX0Z (build 634): 44.1 kHz, ring 0..882",
+                     "stalker-occasional-background-audio-passes-2026-12-02 (Send Log 9D84M1, build 724; negative)",
                      "tests/host/check-audio-io-auto.py"],
     },
     {
@@ -3101,6 +3459,20 @@ RULES = [
                   "from this build on BCD notices, says that the game closed and returns to the library.",
         "evidence": ["gta-iv-2026-10-21 (gta4-freeze, build 576)", "Stranglehold RVBE4K (build 569)",
                      "tests/host/check-session-end.py (build 578)"],
+    },
+    {
+        "id": "native-program-name-dangling-pointer",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 0,
+        "evaluateWhenRan": True,
+        # 555GW4 (724): a native network state thread asked libc for the app name.
+        # A guest had made that pointer refer to a thread's expired stack storage.
+        "all": [s("[mach-deliver]", "NATIVE-THREAD DECLINE", "_platform_strlen", since_launch=True),
+                s("[native-bt] progname ptr=", "== x", "the faulting string is the program name", since_launch=True)],
+        "reason": "The iOS app crashed while reading its process name, after a Wine guest replaced it with a pointer to temporary storage. "
+                  "BCD now keeps the host process name throughout each Wine session.",
+        "evidence": ["native-program-name-dangling-pointer-2026-12-02 (Send Log 555GW4, build 724)", "tests/host/check-session-end.py"],
     },
     {
         "id": "dock-game-died-session-open",
@@ -3706,6 +4078,39 @@ RULES = [
         "evidence": ["dolphin-bluetoothapis-2026-11-08 (Send Log 5ZT354, build 634: c0000135 at the loader)", "tests/host/check-optin-dlls.py"],
     },
     {
+        "id": "gog-galaxy-qt-bluetoothapis",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = bluetoothapis"],
+        "priority": 10,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        # GNFYZ8 (724): the 64-bit Galaxy Qt web engine imports bthprops indirectly.
+        "all": [s("err:module:import_dll Library bluetoothapis.dll (which is needed by", "bthprops.cpl", "not found", since_launch=True),
+                s("err:module:import_dll Library bthprops.cpl (which is needed by", "Qt6WebEngineCore.dll", "not found", since_launch=True),
+                s("err:module:loader_init Importing dlls for", "GalaxyClient.exe", "status c0000135", since_launch=True)],
+        "any": [s("err:module:import_dll Library Qt6WebEngineCore.dll (which is needed by", "GalaxyClient.exe", "not found", since_launch=True),
+                s("err:module:import_dll Library Qt6WebEngineWidgets.dll (which is needed by", "GalaxyClient.exe", "not found", since_launch=True)],
+        "none": [s("MADEIRA_OPTIN_DLLS: bluetoothapis.dll -> bluetoothapis-optin.dll", since_launch=True)],
+        "reason": "GOG Galaxy could not start because its Qt browser needs the Windows Bluetooth control panel and bluetoothapis.dll. "
+                  "This gives the launcher the packaged Wine dependency.",
+        "evidence": ["gog-galaxy-qt-missing-bluetoothapis-2026-12-02 (Send Log GNFYZ8, build 724)", "tests/host/check-optin-dlls.py"],
+    },
+    {
+        "id": "pentiment-speech-sapi-optin",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = sapi"],
+        "priority": 8,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        # Pentiment 87WNBT (724): COM finds the registered path but cannot load the library.
+        "all": [s("Pentiment.exe", since_launch=True),
+                s("[dll-missing]", "Speech", "Common", "sapi.dll", "status=c0000135", since_launch=True),
+                s("System.Runtime.InteropServices.COMException (0x80040154)", since_launch=True),
+                s("System.Speech.Internal.ObjectTokens.RegistryDataKey", since_launch=True)],
+        "none": [s("MADEIRA_OPTIN_DLLS: sapi.dll -> sapi-optin.dll", since_launch=True)],
+        "reason": "Pentiment stopped when it tried to start Windows Speech. This option supplies Wine's 64-bit SAPI library "
+                  "at the location the game requested.",
+        "evidence": ["pentiment-speech-missing-sapi-2026-12-02 (Send Log 87WNBT, build 724)", "tests/host/check-optin-dlls.py"],
+    },
+    {
         "id": "gameinput-dll-optin",
         "lines": ["env.MADEIRA_OPTIN_DLLS = gameinput"],
         "priority": 10,
@@ -3779,9 +4184,8 @@ RULES = [
     {
         "id": "exe-window-widened-below-intruder",
         "lines": [],
-        "fixedIn": 669,
+        "noFix": True,   # round 714 (agent F1 S8c; DRAGON BALL FighterZ 1RM2SS, PES 2021 G8DR3D, build 712): 669's fallback did not act in either
         "priority": 5,
-        "noRetry": True,
         "outcomes": ["crashed", "exited-early"],
         # Round 669 (A S9; Hogwarts Legacy 6EW662, EAQKAS, build 665, iPhone19,7): the game's file asks for exe-window-mb = 512, one small
         # mapping iOS put above the window at start (a 1 MB malloc region at 0x15dd00000 / 0x159d00000) made the one fixed allocation fail
@@ -3789,9 +4193,10 @@ RULES = [
         # (StikJITHelper.exeWindowFallbackMB, tests/host/check-exe-window-fallback.py), which then says "executable window widened to".
         "all": [s("[exe-window] could not widen the executable window to"), s("failed to create main module", "c0000018")],
         "none": [s("[exe-window] executable window widened to")],
-        "reason": "Something iOS had put in the game's memory range kept BCD from making room for the game's large program. From build 669 BCD "
-                  "takes the part of that range that is free when it is large enough. Update BCD; until then quit BCD and open it again.",
-        "evidence": ["hogwarts-legacy-exe-window-intruder-2026-11-17 (Send Logs 6EW662 and EAQKAS, build 665)"],
+        "reason": "iOS had put memory of its own inside the range the game's large program must load at, in this start of BCD, and the free part below "
+                  "it was too small for the program. No setting changes it: quit BCD completely (swipe it away in the app switcher), open it again and "
+                  "start the game; iOS lays memory out anew at every start. From build 715 BCD also uses the free part when it holds the program's own size.",
+        "evidence": ["hogwarts-legacy-exe-window-intruder-2026-11-17 (Send Logs 6EW662 and EAQKAS, build 665)", "1RM2SS, G8DR3D (712)"],
     },
     {
         "id": "dock-steam-client-lacks-interface-adapter",
@@ -3821,16 +4226,16 @@ RULES = [
         "noFix": True,
         "evaluateWhenRan": True,
         "ranOnly": True,
+        "requiresObservedFrames": True,
         "priority": 85,
         # Round 669 (A S1; The Plucky Squire 2DBB6Y, build 665, iPhone18,2): the game played (58.6 FPS) while its sound library
         # libvorbis_64.dll got no JIT-pool copy (a 592 MB pool on an install without the extended address rights was 208 KB short) and failed
         # to load (c0000017). Line rules speak only for failed sessions, x64-image-nocopy included; this one says it for a session that ran.
         "all": [s("[jit-pool] EXHAUSTED (image"), s("no JIT-pool copy for executable section")],
         "none": [s("[madeira-env] game MADEIRA_X64_IMAGE_NOCOPY=1")],
-        "reason": "The game plays, but BCD's code memory was full when one of its libraries was loaded, so that library is missing (often a "
-                  "sound or video library: the game may be silent or show no videos). In the game's settings, Memory & JIT pool, turn on "
-                  "\"Pure-x64 images without a JIT-pool copy\" (env.MADEIRA_X64_IMAGE_NOCOPY = 1).",
-        "evidence": ["the-plucky-squire-libvorbis-pool-full-2026-11-17 (Send Log 2DBB6Y, build 665)"],
+        "reason": "The session recorded frames, and a library could not load because the JIT pool was full. The log can show whether the library belongs to the game or a helper. When pure x64 image copies fill the pool, BCD's optional no-copy setting can reduce that pressure.",
+        "evidence": ["the-plucky-squire-libvorbis-pool-full-2026-11-17 (Send Log 2DBB6Y, build 665)",
+                     "far-cry-5-helper-pool-without-frames-2026-11-29 (Send Log CXB0WS, no match)"],
     },
     {
         "id": "import-miss-in-plugin-subdir",
@@ -4008,6 +4413,23 @@ RULES = [
         "evidence": ["eaapp-origin-stub-direct-start-2026-11-22 (Send Log XP5V1Y, build 682; AYBH4X, JNW3W6, build 665)"],
     },
     {
+        "id": "ea-launcher-handoff-helper-ended-session",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early"],
+        # KECNF3, Mass Effect 2 (724): the EA stub exited for a handoff and the first
+        # launcher passed control to EALaunchHelper. BCD ended Wine while it was alive.
+        "all": [s("[WineProc] Wine exited with code 100010", since_launch=True),
+                s("[WineProc]", "still run (ealauncher.exe)", since_launch=True),
+                s("[phase] spawn:", "EALaunchHelper.exe", since_launch=True),
+                s("[WineProc]", "the last child process exited", since_launch=True),
+                s("[thread-sample]", "first=EALaunchHelper.exe@", since_launch=True)],
+        "reason": "The game handed off to the EA launcher, but BCD stopped the session while the EA launch helper still ran. "
+                  "BCD now gives that handoff time to finish.",
+        "evidence": ["mass-effect-2-ea-handoff-helper-2026-12-02 (Send Log KECNF3, build 724)", "tests/host/check-session-end.py"],
+    },
+    {
         "id": "ealauncher-origin-rstrtmgr",
         "lines": ["env.MADEIRA_OPTIN_DLLS = rstrtmgr"],
         "priority": 11,
@@ -4086,6 +4508,7 @@ RULES = [
         "lines": ["env.MADEIRA_OPTIN_DLLS = qwave"],
         "priority": 10,
         "noRetry": True,
+        "requiresQwaveLoaderThread": True,
         "outcomes": ["crashed", "exited-early"],
         # Round 630 (agent G2 S6; PAYDAY 2 5GYAQA, build 626): the game's own program imports discord_partner_sdk.dll, which imports
         # qwave.dll; the loader ends the start with c0000135 before any code runs, so qwave-dll-optin (Unity's fatal text) cannot match.
@@ -4095,7 +4518,20 @@ RULES = [
         "none": [s("MADEIRA_OPTIN_DLLS: qwave.dll -> qwave-optin.dll")],
         "reason": "The game's Discord library imports qwave.dll (Windows' quality-of-service library), which BCD gives only to the games "
                   "that need it, and Windows refused to start the game without it; the line gives this game Wine's qwave.dll.",
-        "evidence": ["payday-2-qwave-main-import-2026-11-01 (Send Log 5GYAQA, build 626)"],
+        "evidence": ["payday-2-qwave-main-import-2026-11-01 (Send Log 5GYAQA, build 626)",
+                     "palworld-qwave-separate-crash-reporter-2026-11-29 (Send Log 86EXN7, no match)"],
+    },
+    {
+        "id": "arc-raiders-missing-msi-import",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = msi,mspatcha,odbccp32,sxs,rstrtmgr"],
+        "priority": 10,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("import_dll Library msi.dll (which is needed by", "PioneerGame.exe", "not found", since_launch=True),
+                s("loader_init Importing dlls for", "PioneerGame.exe", "failed, status c0000135", since_launch=True)],
+        "none": [s("MADEIRA_OPTIN_DLLS: msi.dll -> msi-optin.dll", since_launch=True)],
+        "reason": "Windows stopped ARC Raiders before it started because its program imports msi.dll. BCD can try its optional Wine Windows Installer libraries for this game.",
+        "evidence": ["arc-raiders-missing-msi-import-2026-11-29 (Send Log J78FMA, build 721)"],
     },
     {
         "id": "eaapp-background-service-msi-dll",
@@ -4446,6 +4882,38 @@ RULES = [
                      "tests/host/autotune_engine_checks.swift (window sizes)"],
     },
     {
+        "id": "dock-ceg-service-svcctl-1726",
+        "lines": [],
+        "noFix": True,
+        "session": "dock",
+        "priority": 3,
+        # Round 714 (agent F1; Mafia II 066P0C, Call of Duty: Black Ops CSP7E6 CT98X6 NS4R70, Sniper Elite V2 EYCX54, Hitman: Absolution PKTC7C, build 712):
+        # Valve's 32-bit Steam Client Service ends within half a second of every start, after its first call to services.exe over \pipe\svcctl failed
+        # (RPC 1726, then "no context handle found"). The same lost connection stops Rockstar's Launcher and PunkBuster services in 43 archive logs.
+        # Build 632's service start acts and fails (1053, then -1); the job answers 55 only because no service answers. Not solved.
+        "all": [s("[dock-report] ceg-service-start=-1"), s("[dock-report] ceg-service-start-retry=1053")],
+        "any": [s("RpcServerAssoc_FindContextHandle no context handle found"), s("service_run_main_thread failed to open service manager error 1726")],
+        "reason": "The Steam helper service that builds this game's executable could not start in this start of BCD: it ended at once, after its first call "
+                  "to Windows' service manager was lost (RPC error 1726). The same stop hits other helper services; it does not happen in every start. "
+                  "Quit BCD completely and start the game again; no setting is known to change it.",
+        "evidence": ["ceg-service-svcctl-1726-2026-11-23 (Send Log 066P0C, build 712)", "CSP7E6, CT98X6, NS4R70, EYCX54, PKTC7C (712)"],
+    },
+    {
+        "id": "dock-ceg-service-pool-overrun",
+        "lines": [],
+        "noFix": True,
+        "session": "dock",
+        "priority": 3,
+        # Round 714 (agent F1; Hitman: Absolution JAWSRV, build 686; CBTMYR, S908YS, 95635N, 9MP4YA, 0TF6NN, 7NVV4P, ZDQYB3, DM71HT): Valve's service started, its
+        # job mapped a CEG-stamped 32-bit image whose section table claims 256 MB, and the pool pages after the copy lost EXEC. The engine change (clamp the
+        # sections for Valve's service) is not in 715; the device test is env.MADEIRA_POOL_CLAMP_SECTIONS = 1.
+        "all": [s("[dock-report] ceg-service-start=0"), s("[pool-section-overrun]", ".cegm", "ends past the copy")],
+        "none": [s("[pool-section-reach]", "clamped to the copy")],
+        "reason": "Valve's helper service started, but while it built this game's executable BCD's code memory lost its execute permission (a 32-bit part of "
+                  "the copy protection has a section table that reaches 256 MB). Steam then answered 55 after about 100 seconds. Not solved yet.",
+        "evidence": ["ceg-service-pool-overrun-2026-11-23 (Send Log JAWSRV, build 686)"],
+    },
+    {
         "id": "dock-ceg-result-55",
         "lines": [],
         "fixedIn": 632,
@@ -4468,7 +4936,8 @@ RULES = [
         "any": [s("[dock-game-end]"), s("[frontend] returned to library")],
         # Round 669 (C MAF-1; Mafia II 5JYWN4, B4VFMS, build 665, an install without memory rights): the 32-bit CEG job never started
         # ("[wow-window] refused: map too small"); wow-window-no-address-space says so, not this verdict.
-        "none": [s("[wow-window] refused: map too small")],
+        # Round 714 (agent F1): a start whose service ended at once is dock-ceg-service-svcctl-1726's.
+        "none": [s("[wow-window] refused: map too small"), s("[dock-report] ceg-service-start=-1")],
         # Night round 2026-11-11 (agents G2 S3, T2 S-CEG1; Bionic Commando R0GHX7, Mafia II HJZJ1P, 7XG9VK, WFRZ8A, build 634): build 632's service start
         # did not hold on these devices (the service dies after the Dock's 2 s settle, or the job still answers 55 after two retries). The reason below
         # no longer claims that the service was "not up" or that 632 fixes it; the app's "Build 632 fixed this crash, yet build N still showed it: export
@@ -4495,12 +4964,13 @@ RULES = [
         # ends in the background with neither line below; the retry report and the starting screen's "waiting" view are the same stop.
         "any": [s("[dock-game-end]"), s("[frontend] returned to library"), s("[steam-launch-view] reveal reason=button scene=waiting"),
                 s("[dock-report] ceg-request-retry=")],
-        "none": [s("[dock-report] ceg-result=55")],
-        "reason": "Valve's copy protection (CEG) could not prepare this game's program: the Steam client in BCD Dock asked Valve's own Windows service "
-                  "to build it three times and the service answered with an error (55) each time. Build 632 starts that service first and asks again, "
-                  "which did not help on every device; from build 652 the log says more about the service.",
+        "none": [s("[dock-report] ceg-result=55"), s("[dock-report] ceg-service-start=-1")],   # round 714 (agent F1): see dock-ceg-service-svcctl-1726
+        "reason": "While Valve's copy protection (CEG) was preparing this game's program, the Steam client in BCD Dock reported an error (55) "
+                  "from Valve's Windows service. Build 632 starts that service first and retries on this error. The report can end while a retry "
+                  "is still running, and from build 652 it includes more about the service.",
         "evidence": ["mafia-ii-ceg-job-55-after-retries-2026-11-09 (Send Log HJZJ1P, build 634)", "tests/host/check-dock-ceg-prepare.py",
-                     "black-ops-ceg-55-player-left-3xmzcz-2026-11-16 (Send Log 3XMZCZ, build 665)"],
+                     "black-ops-ceg-55-player-left-3xmzcz-2026-11-16 (Send Log 3XMZCZ, build 665)",
+                     "just-cause-2-ceg-job-55-first-retry-2026-12-02 (Send Log D5BFGM, build 724)"],
     },
     {
         "id": "dock-ceg-result-3",
@@ -4601,6 +5071,18 @@ RULES = [
         "reason": "The game closed itself with exit code 1 (after a crash, its own crash handler ended it) before it showed a picture, and BCD kept "
                   "the session open on the empty screen; from this build on BCD ends the session and says so.",
         "evidence": ["black-mesa-exit1-session-open-2026-11-08 (Send Log 8V90T6, build 634)", "tests/host/check-dock-game-end.py (build 652)"],
+    },
+    {
+        "id": "rockstar-local-services-batch-written-late",
+        "lines": [],
+        "fixedIn": 724,
+        "priority": 5,
+        "all": [s("[bcd-ui] play local"), s("[madeira-env] game MADEIRA_ROCKSTAR_LOCAL_SERVICES=1"),
+                s("Can't recognize", "bcd-games", ".bat'")],
+        "none": [s("[rockstar-services] prepared local batch")],
+        "reason": "The launch used the local Rockstar services option before BCD had written its startup batch. "
+                  "From build 724, BCD prepares the batch after loading the actual launch profile.",
+        "evidence": ["gta-v-enhanced-local-services-batch-2026-11-30 (Send Log AQM19A, build 721)"],
     },
     {
         "id": "rockstar-local-services",
@@ -4950,6 +5432,20 @@ RULES = [
         "evidence": ["gta5-legacy-bad-pool-window-2026-10-29 (Send Log 71GQSA, build 622)", "app/Madeira/StikJITHelper.swift cutHolesAroundWindow"],
     },
     {
+        "id": "bad-pool-cut-plug-covered-landing",
+        "lines": [],
+        "fixedIn": 723,
+        "priority": 2,
+        # Round 722 (HBT38J): the split-off 557 MB landing run began four MB into the original 561 MB run.
+        # Plugging the whole original run removed the only landing site and all three requests fell in the guest window.
+        "all": [s("ml1036: pool-window-cut:", "0x148000000+557MB"),
+                s("ml1036: pool-window-cut: plugged uncut hole 0x147c00000+561MB", "lands at 0x148000000"),
+                s("BAD POOL: no valid placement after retries")],
+        "reason": "BCD reserved the space it had just chosen for the JIT pool. This build only reserves the part before the landing site.",
+        "evidence": ["slay-the-spire-pool-cut-plug-2026-11-29 (Send Log HBT38J, build 721)",
+                     "tests/host/check-pool-window-cut.py"],
+    },
+    {
         "id": "bad-pool-guest-window-exact-fit",
         "lines": [],
         "fixedIn": 652,
@@ -5134,6 +5630,19 @@ RULES = [
         "evidence": ["mono-backpatch-lock-leak-2026-10-28 (Send Logs 9DEZ8A Kindergarten, 997BBV Mycopunk, XYPY9J Skate Story, build 622)",
                      "round 624: the build-623 bytes in R.E.P.O. 1JXGHN, AJ7RNE, X8X6QM, YRCHHS",
                      "tools/patch-fex-ios-mono-bp-unlocked-miss.py; tests/host/check-fex-mono-bp-unlocked-miss.py"],
+    },
+    {
+        "id": "turing-complete-executable-section-miss",
+        "lines": [],
+        "fixedIn": 726,
+        "priority": 2,
+        "all": [s("library launch Turing Complete:"), s("[iOS-xquery] MISS"),
+                s("[iOS-noexec] status=NOEXEC"), s("[noexec-who]", "now: a view", "(section, SEC_COMMIT)"),
+                s("[noexec-who] alias:", "live anonymous JIT alias", "the views agree")],
+        "reason": "FEX could not find a live executable section page used by Turing Complete. Update BCD and apply Reset to Recommended "
+                  "for the game so its 64-bit executable-page recheck is enabled.",
+        "evidence": ["turing-complete-executable-section-2026-11-21 (K65ZVY, build 686, iPhone Duo)",
+                     "bcd-games #73 (sky9662); tools/patch-fex-ios-exec-recheck.py"],
     },
     {
         "id": "d2r-loader-empty-code-view",
@@ -6113,6 +6622,21 @@ RULES = [
                      "dotnet-stub-page-tail-read-2026-11-01b (Send Log FGD7HC)", "4K5NTH (build 626)"],
     },
     {
+        "id": "borderlands2-launcher-native-d3d9-arena-space",
+        "lines": ["env.MADEIRA_D3D9 = emulated"],
+        "priority": 6,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("D3D9 frontend: MADEIRA_D3D9=native via bcd.cfg d3d9", since_launch=True),
+                s("[win-name]", "Borderlands 2 launcher", since_launch=True),
+                s("[d3d9-arena] chunk", "committed 64 MB", count=6, since_launch=True),
+                s("[d3d9-arena] high water 0 MB, in use 0 MB, committed 64 MB", count=6, since_launch=True),
+                s("[d3d9-arena] VirtualAlloc failed; the guest address space is exhausted", since_launch=True)],
+        "none": [s("[madeira-env] game MADEIRA_D3D9=emulated", since_launch=True)],
+        "reason": "The Borderlands 2 launcher ran out of 32-bit address space after repeatedly reopening the native Direct3D 9 frontend. BCD can try the emulated frontend for this game.",
+        "evidence": ["borderlands2-launcher-native-d3d9-arena-space-2026-11-29 (Send Log EH1EVH, build 721)"],
+    },
+    {
         "id": "portal-d3d9-native-illegal-thunk",
         "lines": ["env.MADEIRA_D3D9 = emulated"],
         "priority": 6,
@@ -6282,6 +6806,19 @@ RULES = [
                      "bioshock-remastered-epic-store-box-2026-10-30 (VV1JGH, build 623, iPad15,3)"],
     },
     {
+        "id": "epic-host-start-autotune-layer-late",
+        "lines": [],
+        "fixedIn": 723,
+        "priority": 6,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[epic-launch] start", "signed-in=1", "host=1", "held=0"),
+                s("[autotune]", "this session adds", "env.BCD_EPIC_HOST_START = 1"),
+                s("[bcd-host] no report", since_launch=True)],
+        "none": [s("[epic-launch] host start held")],
+        "reason": "The Epic launcher decided whether to keep BCD Host before it received the Auto-Tune setting. From build 723 the signed-in launch uses the actual session configuration for that decision.",
+        "evidence": ["epic-host-start-autotune-layer-late-2026-11-29 (Send Log TXAV99, build 721)", "tests/host/check-epic-host-hold.py"],
+    },
+    {
         "id": "epic-host-start-lost-eos64",
         "lines": ["env.BCD_EPIC_HOST_START = 1"],
         "priority": 14,
@@ -6423,9 +6960,8 @@ RULES = [
         # scorer counts the box as a crash at stage 3 and no rule spoke ("no known fix"). The title is in exactly these three logs of the
         # archive, none a Dock session; a Dock session never matches ("session": "library"). BCD does not stand in for Valve's client.
         "all": [s("[win-name]", "class='#32770' text=\"Steam Error\"")],
-        "reason": "This game asks for Valve's Steam client when it starts, and a game started as a program file has none: it showed its "
-                  "\"Steam Error\" box and quit. If you own it on Steam, sign in to Steam in BCD and start it from your Steam library "
-                  "(BCD Dock), which runs Valve's client for it. No setting changes this box.",
+        "reason": "The game displayed its Steam Error box because its local program-file launch needs Valve's Steam client. "
+                  "If you own it on Steam, sign in to Steam in BCD and start the game from the Steam library through BCD Dock.",
         "evidence": ["steam-error-box-no-client-2026-10-31 (Send Log 1VZMAH, The Long Drive, build 625)", "uch-steam-error-box-ran-2026-11-13 (Send Log 8X921R, build 653)", "S8HM8C (Slay the Spire 2, build 625)",
                      "TC2KZ9 (Ride, build 625)"],
     },
@@ -6548,6 +7084,71 @@ RULES = [
         "evidence": ["the-witcher-enhanced-edition-silent-exit-2026-10-31 (Send Log STQXBJ, build 625)", "V9H3T6 failed, 50KKEW played (build 614)"],
     },
     {
+        "id": "ea-launcher-jit-pool-exhausted-with-single-region",
+        "lines": ["pool-split = 1"],
+        "priority": 5,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[jit-pool] EXHAUSTED (image", since_launch=True),
+                s("[jit-pool]", "wined3d.dll", "no JIT-pool copy for executable section .text", since_launch=True),
+                s("NtMapViewOfSection status=c0000017 proc=eadesktop.exe", since_launch=True)],
+        "none": [s("[game-cfg]", "pool-split=1", since_launch=True), s("[game-cfg]", "pool-split = 1", since_launch=True),
+                 s("[pool-split] the second region landed at", since_launch=True),
+                 s("[pool-split]", "second region ready", since_launch=True)],
+        "reason": "The EA app ran out of space for translated code while loading Wine's graphics library. A split JIT pool may help this load. The browser's separate address-space shortage can still prevent startup.",
+        "evidence": ["ea-launcher-jit-pool-exhausted-with-single-region-2026-11-29 (Send Log 1VPYX7, build 721)"],
+    },
+    {
+        "id": "ea-launcher-jit-pool-exhausted-after-split-miss",
+        "lines": ["pool-split-retry = 1"],
+        "priority": 5,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[pool-split] the second region landed at", "the pool stays one region", since_launch=True),
+                s("[jit-pool] EXHAUSTED (image", since_launch=True),
+                s("[jit-pool]", "opengl32.dll", "no JIT-pool copy for executable section .text", since_launch=True),
+                s("NtMapViewOfSection status=c0000017 proc=eadesktop.exe", since_launch=True)],
+        "none": [s("[game-cfg]", "pool-split-retry=1", since_launch=True),
+                 s("[game-cfg]", "pool-split-retry = 1", since_launch=True)],
+        "reason": "The EA app filled the small JIT pool after BCD had to release the misplaced second region. BCD can retry that region. The browser's independent address-space shortage can still prevent startup.",
+        "evidence": ["ea-launcher-jit-pool-exhausted-after-split-miss-2026-11-29 (Send Log 30C3ZP, build 721)"],
+    },
+    {
+        "id": "steam-owned-shared-depot-manifest-context",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 4,
+        "all": [s("[steam-depot] selection app=409710", "1523211[-]sel<1523210"),
+                s("[steam-depot] manifest-code refused app=1523210 depot=1523211", "eresult=15"),
+                s("[steam-depot] failed app=409710 reason=refused-401")],
+        "reason": "Steam refused the file list for a shared BioShock Remastered depot under its owner app. Build 725 also asks Steam "
+                  "under the installing app when the signed-in account owns the depot.",
+        "evidence": ["bioshock-remastered-shared-depot-2026-12-02 (Send Log 2KGGBS, build 724)",
+                     "tests/host/check-steam-library.py"],
+    },
+    {
+        "id": "opencode-soft-pool-untracked-base",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 4,
+        "all": [s("[soft-pool] GRANTED soft 0x7400000000", "base returned 0x72eb700000", "size=0x400000000", since_launch=True),
+                s("[nt-fail]", "proc=opencode.exe", "status=c0000019", "hint=0x72eb701000", since_launch=True)],
+        "reason": "OpenCode received a soft reservation with a base outside the range BCD tracked. From build 725 an unsupported "
+                  "offset returns the reservation error so the program can respond to it.",
+        "evidence": ["opencode-soft-pool-untracked-base-2026-12-02 (Send Log ERVX24, build 721)", "tests/host/check-soft-pool-decommit.py"],
+    },
+    {
+        "id": "ea-desktop-later-browser-reservations-refused",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "all": [s("[jumbo#", "size=0x800000000 (32768 MB)", "-> 0x0 st=0xc0000018", since_launch=True),
+                s("[nt-fail]", "proc=eadesktop.exe", "status=c0000017", "size=0xfffff0000 ", since_launch=True)],
+        "reason": "The EA app's browser could not reserve its next large address ranges. The launcher stopped before the game "
+                  "could start. The launcher needs a compatible address layout for those requests.",
+        "evidence": ["ea-desktop-later-browser-reservations-2026-12-02 (Send Log FR7PFF, build 724)", "EXEJZ6, build 724"],
+    },
+    {
         "id": "chromium-soft-pool-arena-collision",
         "lines": [],
         "noFix": True,
@@ -6558,7 +7159,8 @@ RULES = [
         # the emulator's own slot, so its commits there collide ("[soft-pool] COLLISION: commit 0x7c...") and it stops itself (0x80000003). The real
         # fix is the owner's deferred decision (a layout-2 Chromium host). "none": the Social Club pool layout is already in force.
         "all": [s("[soft-pool] GRANTED soft 0x7800000000", "size=0x800000000"), s("[soft-pool] COLLISION: commit 0x7c")],
-        "none": [s("[madeira-env] game MADEIRA_SC_PA_POOLS=")],
+        "none": [s("[madeira-env] game MADEIRA_SC_PA_POOLS="),
+                 s("[nt-fail]", "proc=eadesktop.exe", "status=c0000017", "size=0xfffff0000 ", since_launch=True)],
         "reason": "This program contains a web browser (Chromium) whose memory manager asks for a 32 GB block of address space in one piece. iOS "
                   "leaves BCD no free block that large, so the program stops itself while it starts. No setting changes this yet.",
         "evidence": ["chromium-soft-pool-arena-collision-d31qtg-2026-11-03 (Send Log D31QTG, build 626)", "PBCJCA, 3TGW98, YXVV7W (BeamNG.drive)"],
@@ -6647,6 +7249,19 @@ RULES = [
         "evidence": ["unrailed-2-godot-gl-probe-2026-11-17 (Send Logs A6XKZG, 74GRZP, SKF1KF, build 665)"],
     },
     {
+        "id": "rayman3-setup-d3d8-no-opengl",
+        "lines": ["gl-backend = zink"],
+        "priority": 2,
+        "noRetry": True,
+        "all": [s("NtCreateUserProcess: image=", "R3_Setup_DX8.exe", since_launch=True),
+                s("[unixlib] opengl32 (GL-absent stub table)", since_launch=True),
+                s("wined3d_caps_gl_ctx_create", "Failed to find a suitable pixel format.", since_launch=True),
+                s("[msgbox-origin] box", "Rayman 3 Setup Error", "At least version 8.1 is required", since_launch=True)],
+        "none": [s("[unixlib] opengl32 (winios WGL)", since_launch=True)],
+        "reason": "Rayman 3's setup loaded Direct3D 8 but Wine could not create an OpenGL context. Try the desktop OpenGL backend for this setup.",
+        "evidence": ["rayman3-d3d8-setup-no-opengl-2026-12-02 (Send Log N1666Q, build 724)", "S9ZVNH and C7QKVA (GLES instead of the stub)"],
+    },
+    {
         "id": "opengl-only-no-context",
         # Build 632: BCD has its own OpenGL driver, a game's choice (gl-backend = zink: desktop OpenGL through Mesa's Zink on MoltenVK, or gles;
         # docs/OPENGL.md, Game details > Direct3D > OpenGL), off until it is chosen, so what this rule says now is the line that turns it on.
@@ -6710,6 +7325,7 @@ RULES = [
                 s("[msgbox-origin] box", "Temp choose Format Failed"),
                 s("[win-name] #", "Call to Init() failure"),
                 s("[win-name] #", "WGL: The driver does not appear to support OpenGL"),
+                s("[guest-log]", "GLFW", "WGL: The driver does not appear to support OpenGL", since_launch=True),
                 s("[win-name] #", "Failed to create OpenGL window"),
                 s("[win-name] #", "Failed to create OpenGL context"),
                 s("Session log: logs/GeometryDash.exe-"), s("[session-log] Steam game GeometryDash.exe:"),
@@ -6780,7 +7396,10 @@ RULES = [
         # Build 632: a Godot 4.0-4.2 game that starts its Vulkan renderer first ("Unable to initialize Vulkan video driver", the rule below) is not
         # helped by OpenGL, which it would use only with --rendering-driver opengl3: it stays that rule's known failure, not an attempt here.
         # Round 707 (agent S1 S15; Anodyne C86AYQ): not Adobe AIR, whose runtime draws without OpenGL; its next wall is AIR's own spin.
-        "none": [s("Adobe AIR.dll", "[iOS-xins]"), s("[present] ml1175", since_launch=True), s("[win-name] #", "Unable to initialize Vulkan video driver"),
+        # Round 714 (agents G1 S2, M4 S15; HolyKnightRicca AW3R71, Sonic Superstars XZJXM0, and CoG E2YYF3, CPM 2 MWG412, 7FN8ZF, LEGO Builder's
+        # Journey DP2JAP, Sorry We're Closed CFKT5K in the archive): a Unity player imports opengl32.dll, and one that stops before Direct3D (a CoreCLR
+        # spin, a NULL IL2CPP table) matched the weak session signal and was told gl-backend = zink. A Unity Windows player never needs it.
+        "none": [s("Load module UnityPlayer.dll"), s("Adobe AIR.dll", "[iOS-xins]"), s("[present] ml1175", since_launch=True), s("[win-name] #", "Unable to initialize Vulkan video driver"),
                  s("failed to create main module")],   # round 668 (K1 S13; 7dLauncher VCXF89): the program never loaded, OpenGL was never reached
         "reason": "This game draws with OpenGL, and BCD gives a game no OpenGL until it is turned on: it cannot make its window and stops. The "
                   "line turns on BCD's OpenGL, which is new and not tried on every game. Direct3D games are not affected.",
@@ -6947,6 +7566,36 @@ RULES = [
                      "~/madeira-local/intake/analysis/tur600/ajan37.md"],
     },
     {
+        "id": "sonic-rumble-short-image-section-copy",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 3,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        # 5KTS89: recycling a held view left a 64 KiB mapping, and a much larger PE copy then
+        # faulted at its first absent page while the section mapper held virtual_mutex.
+        "all": [s("ucldr_SonicRumble_ST_loader_x64.exe", since_launch=True),
+                s("[free-delay]", "held release(s)", "freed at once", since_launch=True),
+                s("[vm-fault-wait]", "a read fault", "waits for virtual_mutex", since_launch=True),
+                s("[thread-stacks]", "Madeira`virtual_map_section+", since_launch=True),
+                s("[thread-stacks]", "_platform_memmove", "run=3 susp=0 cpu=0", since_launch=True)],
+        "reason": "The section mapper stopped while copying an image after part of its former mapping had been reused. "
+                  "The copy now checks the source when an image extends beyond its view.",
+        "evidence": ["sonic-rumble-short-image-section-copy-2026-12-02 (Send Log 5KTS89, build 724)", "tests/host/check-mz-view.py"],
+    },
+    {
+        "id": "aciii-l2-cache-assertion",
+        "lines": [],
+        "noFix": True,
+        "priority": 4,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("ACIII.exe", since_launch=True),
+                s("ASSERT FAILURE:", "m_L2CacheSize", "L2Unified", since_launch=True),
+                s("exit_code=0xc000001d", since_launch=True)],
+        "reason": "Assassin's Creed III stopped at its own L2 cache consistency check. The cache values seen by the game "
+                  "need to be compared before changing how BCD reports the processor.",
+        "evidence": ["aciii-l2-cache-assertion-2026-12-02 (Send Log M02TMD, build 724; also 8ZMM12 and 30D44C)"],
+    },
+    {
         "id": "virtual-mutex-fault-self-deadlock",
         "lines": [],
         "fixedIn": 613,
@@ -7004,6 +7653,34 @@ RULES = [
                   "Direct3D 9 for 64-bit games (DXMT, drawing through Metal).",
         "evidence": ["pico-park-d3d9-64bit-2026-10-20 (XF08D7, build 574)", "dont-starve-together-d3d9-64bit-2026-10-19 (75HZ4Q, build 574)",
                      "a-hat-in-time-d3d9-64bit-2026-10-17 (GBDT12, build 565)", "tests/host/check-d3d9-x64-default.py (build 602)", "docs/OPENGL.md"],
+    },
+    {
+        "id": "clear-sky-ps11-texture-instruction",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("Load module xrEngine.exe", since_launch=True),
+                s('[hlsl-fail] profile="ps_1_1" entry="main_ps_1_1"', since_launch=True),
+                s('[hlsl-fail]', 'E7002: Instruction "texld"', 'is not supported for the current target', since_launch=True),
+                s("[msgbox-origin]", "Pixel Shaders v1.1 or higher required", since_launch=True)],
+        "reason": "Clear Sky's post-processing shader could not compile for Shader Model 1.1. BCD needs a compatible implementation of its texture instruction for this shader target.",
+        "evidence": ["clear-sky-ps11-texture-instruction-2026-11-29 (Send Log V6914V, build 721)"],
+    },
+    {
+        "id": "morrowind-d3d8-render-creation",
+        "lines": ["env.MADEIRA_D3D8 = d3d9"],
+        "priority": 8,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module Morrowind.exe", since_launch=True),
+                s("Load module", "(d3d8.dll-", since_launch=True),
+                s("wined3d_adapter_gl_init Failed to get a GL context", since_launch=True),
+                s("[msgbox-origin]", "Render Creation Error:", "System description not found", since_launch=True)],
+        "none": [s("d3d8.dll -> d3d8to9.dll", since_launch=True),
+                 s("[madeira-env] game MADEIRA_D3D8=d3d9", since_launch=True)],
+        "reason": "Morrowind could not start its Direct3D 8 renderer because Wine could not create an OpenGL context. BCD can try translating Direct3D 8 through its Direct3D 9 backend for this game.",
+        "evidence": ["morrowind-d3d8-render-creation-2026-11-29 (Send Log TJ4Q22, build 721)"],
     },
     {
         "id": "d3d8-to-d3d9",
@@ -7345,6 +8022,20 @@ RULES = [
         "evidence": ["yakuza-5-lookup-minus-one-2026-11-02 (Send Log 0T6XA7, build 625)", "15V8K3, R6EYST (round 626)"],
     },
     # Round 624 (lead), from the analysis reports B, D2 and E1 (tur624) ---------------------------------------------------------------
+    {
+        "id": "enter-the-gungeon-address-space-full-during-play",
+        "lines": [],
+        "noFix": True,
+        "priority": 59,
+        "outcomes": ["crashed"],
+        "all": [s("[device] address-map=", "increased-memory=0"),
+                s("Load module EtG.exe", since_launch=True),
+                s("[mmap-place] ml1027 NO GAP FITS", since_launch=True),
+                s("NtAllocateVirtualMemory status=c0000017 proc=etg.exe", "size=0x810000", since_launch=True),
+                s("[av-detail]", "p0=WRITE p1=0x200000 ", since_launch=True)],
+        "reason": "Enter the Gungeon played until its process failed to reserve another address range. This install lacked increased-memory rights. Recheck the same gameplay with a supported signing profile that includes those rights.",
+        "evidence": ["enter-the-gungeon-address-space-full-during-play-2026-11-29 (Send Log BETTFZ, build 721)"],
+    },
     {
         "id": "address-band-full-without-rights",
         "lines": [],
@@ -7747,6 +8438,18 @@ RULES = [
                      "The Forest and Outlast 2 rules (the same line)"],
     },
     {
+        "id": "d3d9-query-result-lost-after-retirement",
+        "lines": ["env.DXMT_D9_QUERY_LOST_MS = 5000"],
+        "priority": 29,
+        "outcomes": ["hung"],
+        "all": [s("[WineProc] MADEIRA_D3D9_X64=dxmt", since_launch=True),
+                s("[d3d9-query-stuck]", "type=9 began=1 ended=1", "(lost: the work it was issued behind has retired", since_launch=True)],
+        "none": [s("[d3d9-query-lost]", "watchdog on", since_launch=True)],
+        "reason": "DXMT reports an occlusion query still missing its result after its GPU work finished. This option tries returning visible "
+                  "after five seconds for that completed work.",
+        "evidence": ["tf2-d3d9-query-result-lost-2026-12-02 (Send Log 2NRACV, build 724)", "tests/host/check-d9-query-stuck.py"],
+    },
+    {
         "id": "d3d9-x64-query-poll-spin",
         "lines": ["env.DXMT_QUERY_SETTLE_EMPTY = 1"],
         "priority": 30,
@@ -7757,7 +8460,8 @@ RULES = [
         # DXMT_QUERY_SETTLE_EMPTY settles (on in the 32-bit Direct3D 9, off in d3d9-dxmt.dll, which reads the same switch). An attempt: "[spin]"
         # names any 64-bit Direct3D 9 poll loop.
         "all": [s("[WineProc] MADEIRA_D3D9_X64=dxmt"), s("[spin] ml1140", "look 1: x64->EC"), s("[spin] ml1140", "go to d3d9.dll+")],
-        "none": [s("[madeira-env] game DXMT_QUERY_SETTLE_EMPTY=1")],
+        "none": [s("[madeira-env] game DXMT_QUERY_SETTLE_EMPTY=1"),
+                 s("[d3d9-query-stuck]", "type=9 began=1 ended=1", "(lost: the work it was issued behind has retired", since_launch=True)],
         "reason": "A 64-bit Direct3D 9 game waited for ever on a graphics query that never finished. The line turns on the fix for a query "
                   "that ends in an empty submission.",
         "evidence": ["counter-strike-source-d3d9-query-spin-2026-10-29 (W69RYK, build 622)"],
@@ -8371,6 +9075,18 @@ RULES = [
         "evidence": ["super-naughty-maid-2-wmv-asf-2026-11-20 (Send Log QQ349T, build 682; also WKDM8N, build 665)"],
     },
     {
+        "id": "ys-i-directshow-movie-open-failed",
+        "lines": [],
+        "noFix": True,
+        "priority": 44,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module quartz.dll", since_launch=True),
+                s("[wg-parser] ml1990 connect refused (no container", count=2, since_launch=True),
+                s("[msgbox-origin]", "ys1_source", "failed : CVideoStream::OpenFile(5)", since_launch=True)],
+        "reason": "Ys I stopped opening a movie after BCD's media parser could not identify the stream. The movie's file name and format are needed to find a compatibility fix.",
+        "evidence": ["ys-i-directshow-movie-open-failed-2026-11-29 (Send Log FD37CW, build 721)"],
+    },
+    {
         "id": "dshow-movie-refused-wait",
         "lines": [],
         "noFix": True,
@@ -8579,6 +9295,20 @@ RULES = [
         "evidence": ["timberborn-external-crash-handler-card-2026-11-11 (Send Log 5BM9HV, build 653)", "tests/host/check-external-game-scan.py"],
     },
     {
+        "id": "ea-child-ntdll-image-placement-retry",
+        "lines": [],
+        "fixedIn": 723,
+        "evaluateWhenRan": True,
+        "priority": 3,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "all": [s("[ec-child-ntdll] FAILED to load", "arm64ec-windows/ntdll.dll: 0xc0000017", since_launch=True),
+                s("[Wine child] boot FAILED at stage 'load_child_ec_ntdll'", "EABackgroundService.exe", since_launch=True)],
+        "none": [s("[madeira-env] game MADEIRA_X64_HOOK_ZONE=1", since_launch=True),
+                 s("[hook-zone] madeira-bcd:", since_launch=True)],
+        "reason": "The EA background service could not map its 64-bit ntdll below BCD's placement limit. From build 723, BCD also tries above that limit when the optional hook zone is off.",
+        "evidence": ["ea-child-ntdll-image-placement-retry-2026-11-29 (Send Log B7RBQ4, build 721)", "tests/host/check-image-relax.py"],
+    },
+    {
         "id": "image-load-no-room-under-ceiling",
         "lines": [],
         "fixedIn": 660,
@@ -8623,12 +9353,14 @@ RULES = [
         # reads element 0 of an empty display-record array (UnityPlayer.dll+0xc70d92): the virtual monitor had only the synthesized current mode
         # and no identity the player recognises. The two DXMT lines give it a monitor identity and a mode table (they turned Crash Bandicoot's empty
         # list into 20 modes). A default-on for every 64-bit Direct3D 11 game stays the owner's decision (round 660, section 4).
-        "all": [s("Load module UnityPlayer.dll"), s("[vmode] synthesized CURRENT"), s("[vkmt]", "OpenAdapterFromLuid")],
-        "any": [s("AV READ of 0"), s("AV READ of 8")],
+        "all": [s("Load module UnityPlayer.dll", since_launch=True), s("[vmode] synthesized CURRENT", since_launch=True),
+                s("[vkmt]", "OpenAdapterFromLuid", since_launch=True), s("[term-stack]", "UnityPlayer.dll+0xc70d92", since_launch=True)],
+        "any": [s("AV READ of 0", since_launch=True), s("AV READ of 8", since_launch=True)],
         "none": [s("game DXMT_WSI_MODE_TABLE=1")],
         "reason": "The game's Unity player found no display modes on the virtual monitor and read past an empty list. These lines give the "
                   "monitor an identity and a mode table.",
-        "evidence": ["demons-tilt-unity-empty-displays-2026-11-11 (Send Log FGFKTK, build 653)", "Arcade Paradise Y3M2H4, EF6006; TOEM ESGSEG, PG5FMH"],
+        "evidence": ["demons-tilt-unity-empty-displays-2026-11-11 (Send Log FGFKTK, build 653)",
+                     "repo-handled-null-not-empty-displays-2026-11-29 (Send Log ZWHX8G, no match)"],
     },
     {
         "id": "mtl-tex-fail-d3d11-src",
@@ -8943,8 +9675,9 @@ RULES = [
         "all": [s("NtRaiseHardError 0x50000018"), s("exit_code=0xdeadc0de")],
         # Round 669 (C TM-1; Trackmania YQKE46, build 665): the same stop when the game's Ubisoft Connect files are missing; ubisoft-connect-depot-missing.
         "none": [s("[dock-installers] app=", "status=missing", "uplay_steam_installer")],
-        "reason": "The game's anti-cheat ended it. It does not run under BCD; changing settings will not help.",
-        "evidence": ["redmatch2-enforcer-exit-2026-11-12 (Send Log WYJ72A, build 653)"],
+        "reason": "The program reported a Windows hard error and deliberately ended with status 0xDEADC0DE. The log needs the program's own error details to identify the cause.",
+        "evidence": ["redmatch2-enforcer-exit-2026-11-12 (Send Log WYJ72A, build 653)",
+                     "brawlhalla-generic-hard-error-2026-11-29 (Send Log 4TYGQZ, build 712)"],
     },
     {
         "id": "ryse-protection-initialization-failed",
@@ -8982,9 +9715,35 @@ RULES = [
         # ("[early-detach] rev=ml524", "[OK] Debugger detached.") and the process was gone before Wine started. Not solvable from this log.
         "all": [s("[early-detach] rev=ml524"), s("[OK] Debugger detached.")],
         "none": [s("Starting wineserver..."), s("[session] length=")],
-        "reason": "BCD ended right after the debugger that enabled JIT let go of it, before the game started. Try BCD's own Enable JIT "
-                  "instead of the other app's, and send the log of that start.",
-        "evidence": ["p3r-lc-gone-after-detach-2026-11-13 (Send Log 3SE0G2, build 653)"],
+        "reason": "The log stops after the debugger detached, before Wine started. A complete retry or the iOS termination report can show why startup stopped.",
+        "evidence": ["p3r-lc-gone-after-detach-2026-11-13 (Send Log 3SE0G2, build 653)",
+                     "builtin-jit-detached-incomplete-start-2026-11-29 (Send Log 9W39Y4, build 721)"],
+    },
+    {
+        "id": "assetto-cef3-assembly-not-loaded",
+        "lines": [],
+        "noFix": True,
+        "priority": 24,
+        "outcomes": ["exited-early", "crashed"],
+        "all": [s("Assembly:", "CEF3", "assemblyref_index", since_launch=True),
+                s("System.TypeLoadException:", "AC.Launcher.App:ACshf", "CEF3", since_launch=True)],
+        "reason": "The Assetto Corsa launcher could not load its managed CEF3 assembly. Verify the game files "
+                  "and send a new log of the same launch if it still stops.",
+        "evidence": ["assetto-cef3-assembly-2026-11-30 (Send Log R991C1, build 721)"],
+    },
+    {
+        "id": "sonic-adventure-2-config-file-trace",
+        "lines": ["env.MADEIRA_FILE_TRACE = 1"],
+        "priority": 20,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Failure to load the user config file!", since_launch=True),
+                s("a 32-bit guest faulted at guest 0x00000004", "sonic2app.exe+0x1c13", since_launch=True)],
+        "none": [s("[file-trace] madeira-bcd on:", since_launch=True),
+                 s("MADEIRA_FILE_TRACE=", since_launch=True)],
+        "reason": "Sonic Adventure 2 could not load its user configuration and stopped. The line records the files "
+                  "it attempts to open on the next start. Send the new log to identify the file and path.",
+        "evidence": ["sonic-adventure-2-config-file-2026-11-30 (Send Logs 9W8QZB, FG0R2S, build 721)"],
     },
     {
         "id": "delphi-runtime-error-217",
@@ -9246,6 +10005,31 @@ RULES = [
         "evidence": ["ff7-2013-launcher-enumfonts-2026-11-07 (Send Log 9J06NQ, build 634)", "tests/host/check-wine-enumfonts-facename.py"],
     },
     {
+        "id": "bioshock-sm4-clip-distance",
+        "lines": ["env.MADEIRA_HLSL_FAIL_DUMP = 1"],
+        "priority": 2,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[x86-fault] #1", "(Bioshock.exe+0x528a20)", since_launch=True),
+                s("d3dcompile:", "v33 FAILED", "vs_4_0", since_launch=True),
+                s("d3dcompile:", "E5013: Invalid semantic 'SV_ClipDistance'", since_launch=True)],
+        "reason": "BioShock's vertex shader uses a clip-distance output the compiler refused. This option records the shape of the "
+                  "shader so the output layout can be checked.",
+        "evidence": ["bioshock-sm4-compile-failure-2026-12-02 (Send Log T2TDAR, build 721)", "Wine d3d11 shader signature tests"],
+    },
+    {
+        "id": "vkd3d-sm4-half-arithmetic",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 3,
+        "all": [s("d3dcompile:", "FAILED", "ps_4_0", since_launch=True),
+                s("d3dcompile:", "E5017: Aborting due to not yet implemented feature:", "SM4 half", since_launch=True)],
+        "any": [s("d3dcompile:", "multiplication expression", since_launch=True), s("d3dcompile:", "addition expression", since_launch=True)],
+        "none": [s("d3dcompile:", "E5013: Invalid semantic 'SV_ClipDistance'", since_launch=True)],
+        "reason": "The shader compiler refused half-precision floating-point addition or multiplication. Build 725 can emit those "
+                  "Shader Model 4 operations.",
+        "evidence": ["T2TDAR (BioShock, build 721, separately also rejects clip distance)", "tests/host/check-vkd3d-hlsl-fail-dump.py"],
+    },
+    {
         "id": "bioshock-renderer-null-after-runtime-compile",
         "lines": [],
         "fixedIn": 652,
@@ -9259,6 +10043,8 @@ RULES = [
         # documented HRESULT *pHResult; from build 652 they do (tools/patch-wine-d3dx-hresult.py), and d3dcompiler names a failed compile in the
         # log (tools/patch-wine-d3dcompile-diag.py). That the missing write is BioShock's cause is likely, not proved.
         "all": [s("[x86-fault] #1", "(Bioshock.exe+0x528a20)"), s("vkd3d:", "D3DCompile2VKD3D")],
+        "none": [s("d3dcompile:", "E5013: Invalid semantic 'SV_ClipDistance'", since_launch=True),
+                 s("d3dcompile:", "E5017: Aborting due to not yet implemented feature:", "SM4 half", since_launch=True)],
         "reason": "The game stopped in its renderer right after it compiled its first shaders while running. From build 652 BCD gives the "
                   "game the compile result it asks for, which is the likely cause, and the log names a failed compile. Update BCD; if it "
                   "still stops, send the log.",
@@ -9381,6 +10167,20 @@ RULES = [
                   "The line starts such a heap on that boundary.",
         "evidence": ["expedition-33-transient-heap-va-2026-10-31 (Send Logs HWMBZ2, MKX1Z2, build 625, iPad17,1)",
                      "tests/host/check-d3d12-heap-va-align.py"],
+    },
+    {
+        "id": "dxmt-ordinary-graphics-pipeline-failed",
+        "lines": [],
+        "fixedIn": 724,
+        "priority": 19,
+        "all": [s("d3d11.dll -> d3d11-src.dll"),
+                s("Failed to create PSO:", "Function requires stage_in attributes but no descriptor was set.",
+                  since_launch=True)],
+        "none": [s("[graphics-pso-skip]", since_launch=True)],
+        "reason": "Metal rejected a Direct3D 11 graphics pipeline. Build 724 skips draws that depend on the rejected "
+                  "pipeline in the source-built Direct3D 11 renderer. Send the new log if the scene still fails to render.",
+        "evidence": ["risk-of-rain-2-ordinary-graphics-pso-2026-11-30 (Send Log 72XNM6, build 712)",
+                     "tests/host/check-dxmt-d11-graphics-pso-failed.py"],
     },
     {
         "id": "tessellation-mesh-pso-failed",
@@ -9527,6 +10327,21 @@ RULES = [
                   "6 GB of RAM or more is the safe choice.",
         "evidence": ["fallout-nv-iphone13-memory-limit-2026-10-29 (Send Log JX1S7G, build 622, iPhone14,5, 3661 MB: 104 of 3072 MB of the swap "
                      "file in use at the kill, no refusal; 61GKWQ and VE7H81 end at 2341 and 2267 of 2348 MB)"],
+    },
+    {
+        "id": "darksouls3-limited-map-jumbo",
+        "lines": ["jumbo-mb = 1536"],
+        "priority": 9,
+        "noRetry": True,
+        "all": [s("[va-profile]", "TASK_VM_INFO.max_address=0x458000000"),
+                s("[nt-fail]", "NtAllocateVirtualMemory status=c0000017 proc=darksoulsiii.exe",
+                  "size=0x60000000 type=0x103000"),
+                s("[session]", "play=0s frames=0")],
+        "none": [s("[jumbo-hold]", "want=1536")],
+        "reason": "Dark Souls III started and then could not place its 1536 MiB allocation in the restricted address map. "
+                  "BCD can try holding that space earlier in startup.",
+        "evidence": ["dark-souls-iii-limited-map-jumbo-2026-11-30 (Send Log SKBYBY, build 721)",
+                     "28MBYK, HFCW7A and byte-identical WC7VTX"],
     },
     {
         "id": "memory-limit-device-too-small-4gb-limit",
@@ -9690,6 +10505,20 @@ RULES = [
                   "runs low. A 32-bit program that starts after that needs a free window of its own.",
         "evidence": ["socialclub-helper-idle-window-release-2026-10-23 (Send Log 1HB5J4, build 592, GTA V Enhanced)",
                      "tests/host/check-wow-pressure-release.py"],
+    },
+    {
+        "id": "socialclub-live-helper-oom-after-reclaim",
+        "lines": [],
+        "noFix": True,
+        "priority": 1,
+        "outcomes": ["crashed", "hung", "exited-early"],
+        # Round 722 (JGGX6Y): the dead helper's ranges were reclaimed, but a subsequent live helper still needed a 5 GiB run.
+        "all": [s("[sc-cef] r631 reclaimed a dead SocialClubHelper.exe's V8 reservations:", "range(s)", "released"),
+                s("NtAllocateVirtualMemory status=c0000017 proc=socialclubhelper.exe", "size=0x13fff0000 type=0x2000"),
+                s("[chromium-oom] at exit")],
+        "reason": "Social Club closed after running out of room for a large address range. BCD had already reclaimed the "
+                  "earlier helper's reservations. There is no tested setting for this later allocation failure.",
+        "evidence": ["socialclub-live-helper-oom-after-reclaim-2026-11-29 (Send Log JGGX6Y, build 721)"],
     },
     {
         "id": "socialclub-helper-v8-tables-no-room",
@@ -9916,13 +10745,33 @@ RULES = [
         "lines": [],
         "noFix": True,
         "priority": 4,
-        # Age of Empires II: Definitive Edition (2TBHD6, build 622; ES0P2E, build 611): the game's protection starts a thread while it holds the
-        # loader's lock and waits for it; the new thread needs the lock for its DLL attach, so the program stops until the protection ends it
-        # after 45 s ("loader_section" wait timed out). The keyed loader change of agent C S3 is not proven yet.
+        # The timeout and crash reporter identify a loader wait, including in Age of Empires IV (CJ5HVA).
+        # The lock holder's stack determines what it was waiting for.
         "all": [s("\"../dlls/ntdll/loader.c: loader_section\" wait timed out"), s("BugSplat64.dll")],
-        "reason": "The game's protection starts a thread while it holds the program loader's lock and waits for it, so the whole program "
-                  "stops and the protection ends it after 45 seconds. No setting changes it yet; BCD is being changed for this.",
-        "evidence": ["age-of-empires-ii-de-loader-lock-2026-10-29 (2TBHD6, build 622)", "ES0P2E (build 611)"],
+        "reason": "The loader lock stayed busy while other threads waited, and the game stopped. Send the full log "
+                  "with thread stacks to identify what the thread holding the lock was waiting for.",
+        "evidence": ["age-of-empires-ii-de-loader-lock-2026-10-29 (2TBHD6, build 622)", "ES0P2E (build 611)",
+                     "CJ5HVA (Age of Empires IV, build 721)"],
+    },
+    {
+        "id": "cyberpunk-oversize-overlap-after-virtual-anchor",
+        "lines": ["oversize-reserve-spread = 1"],
+        "priority": 12,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module Cyberpunk2077.exe", since_launch=True),
+                s("[oversize] vres r663 unhinted reserve of 65536 MB", "at the top of the band", since_launch=True),
+                s("[oversize] ml1298 OVERLAP r663: reserve", "+0x800000000", since_launch=True),
+                s("[x64-fault] #1 a 64-bit guest faulted at address 0x0 at RIP 0x140272d0d", since_launch=True)],
+        "any": [s("[session] length=", "play=0s frames=0", "game=Cyberpunk 2077", since_launch=True),
+                s("[session] length=", "play=0s frames=0", "game=Cyberpunk2077", since_launch=True)],
+        "none": [s("[oversize] spread: 32 GiB reservation starts", since_launch=True),
+                 s("[game-cfg]", "oversize-reserve-spread=1", since_launch=True),
+                 s("[game-cfg]", "oversize-reserve-spread = 1", since_launch=True)],
+        "reason": "Part of Cyberpunk 2077's 32 GiB reservation started inside its earlier 16 GiB range. BCD can try placing it beyond the earlier range and below the existing virtual anchor.",
+        "evidence": ["cyberpunk-oversize-overlap-after-virtual-anchor-2026-11-29 (Send Log 073NQQ and eight matching intake keys, build 721)",
+                     "cyberpunk-compact-title-oversize-overlap-2026-12-02 (Send Log Y73GDS, build 721)",
+                     "tests/host/check-oversize-virtual.py"],
     },
     {
         "id": "cyberpunk-oversize-virtual",
@@ -10127,6 +10976,21 @@ RULES = [
         "evidence": ["control-coherent-ui-loop-2026-11-08 (Send Log SM7KCK; 28NE9R, G2CRAR: the same address)"],
     },
     {
+        "id": "rwr-config-winmm-unmapped-callback",
+        "lines": [],
+        "noFix": True,
+        "priority": 0,
+        "outcomes": ["crashed", "exited-early"],
+        # Round 722 (HJ0WAC): the 32-bit configuration child returned to WINMM's old image after that view was unmapped.
+        "all": [s("[phase] spawn:", "rwr_config.exe"),
+                s("Load module WINMM.dll (winmm.dll-114a875136095ef0): 7279F90000"),
+                s("[iOS-xrem]", "0x7279f90000-0x7279fb6000"),
+                s("[entry-fail]", "NoExec block", "guest RIP=0x79fa45e7")],
+        "reason": "The game's configuration tool stopped while an audio callback returned to a library it had unloaded. "
+                  "The DirectInput calling-convention fix addresses a different failure.",
+        "evidence": ["rwr-config-winmm-unmapped-callback-2026-11-29 (Send Log HJ0WAC, build 721)"],
+    },
+    {
         "id": "dinput-ansi-callback-cdecl",
         "lines": [],
         "fixedIn": 669,
@@ -10155,6 +11019,7 @@ RULES = [
         "priority": 91,
         "noRetry": True,
         "outcomes": ["crashed", "exited-early"],
+        "requires32BitFaultPC": True,
         "maxStage": 5,
         # Night round 2026-11-11 (agent G6 S3; Mount & Blade: Warband J0HBPM and XVKHY9, build 630): maxStage 3 -> 5, as x86-null-fault-diag has had since
         # round 630: a wild-pointer crash after the first frames never got the dump. Both logs have [wow-window] and the "Unhandled page fault" line.
@@ -10166,7 +11031,8 @@ RULES = [
         "none": [s("[x86-fault] #"), s("[wow-null32] rev=", "the 32-bit guest used the NULL page")],
         "reason": "A 32-bit program stopped on a wrong pointer in its own code, and no setting is known for it. The line makes the next log "
                   "carry the code and the registers around that place, so that the cause can be named.",
-        "evidence": ["mafia-2-wild-pointer-2026-10-29 (Send Log 052WJE, build 623)"],
+        "evidence": ["mafia-2-wild-pointer-2026-10-29 (Send Log 052WJE, build 623)",
+                     "rdr2-x64-fault-with-wow-child-2026-11-29 (B3W62N; must not match)"],
     },
     {
         "id": "x86-bus-fault-diag",
@@ -10379,6 +11245,9 @@ RULES = [
         # Aliens: Colonial Marines (VMJ4WV, build 623): the game's program imports steam_api.dll, which is not in its folder; the loader ends it
         # with c0000135 at once. Only a load that failed prints the line; BCD never ships the file.
         "all": [s("err:module:import_dll Library steam_api", "not found")],
+        # Round 714 (agent S1 S29; PES 2021 4WFTKQ, Quake 7H142C, DOOM 918GGV, PCTKE8, PJ7WRF, build 712): the file was there; a shrunk JIT pool was full
+        # and the load failed with c0000017: the pool rules (pool-split = 1) name that, not this "incomplete copy" stop.
+        "none": [s("[jit-pool] EXHAUSTED"), s("failed (error c0000017)", "steam_api")],
         "reason": "The game's folder lacks steam_api.dll (or steam_api64.dll), which the game's program needs; this copy of the game is "
                   "incomplete. Add the missing file (or install the game again). No BCD setting changes this.",
         "evidence": ["aliens-colonial-marines-steam-api-missing-2026-10-29 (Send Log VMJ4WV, build 623)"],
@@ -11006,6 +11875,20 @@ RULES = [
         "evidence": ["what-lies-in-the-multiverse-mfc32-2026-10-29 (Send Log T3CXNQ, build 623, iPhone17,4)", "FJT8N0 (build 592), GJFRJE (build 600)"],
     },
     {
+        "id": "age2hd-dock-launcher-mfc32",
+        "lines": ["env.MADEIRA_MFC32 = 1"],
+        "priority": 3,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "session": "dock",
+        "all": [s("MADEIRA_MFC_DOCK=1:", "linked into sysx64", since_launch=True),
+                s("import_dll Library mfc140u.dll (which is needed by", "Age2HD", "Launcher.exe", "not found", since_launch=True),
+                s("loader_init Importing dlls for", "Age2HD", "Launcher.exe", "failed, status c0000135", since_launch=True)],
+        "none": [s("MADEIRA_MFC32=1:", "linked into syswow64", since_launch=True)],
+        "reason": "Age of Empires II HD's 32-bit launcher needs Microsoft's 32-bit MFC. Download the 32-bit MFC in Settings › Visual C++ if it is missing. The line makes it available to this game's launcher.",
+        "evidence": ["age2hd-dock-launcher-mfc32-2026-11-29 (Send Log GSQ0GR, build 721)"],
+    },
+    {
         "id": "mfc32-missing-program",
         "lines": ["env.MADEIRA_MFC32 = 1"],
         "priority": 3,
@@ -11198,10 +12081,13 @@ RULES = [
         # corrupted the call. From build 630 both guards leave such faults alone (signal_arm64_ios.c, tests/host/check-syscall-fault-loop.py).
         "all": [s("_platform_memmove", "NtReadVirtualMemory")],
         "any": [s("[fault-stuck] BREAKING LOOP"), s("SEGV LOOP FATAL")],
+        # Broforce (5P0SQQ, build 724): the syscall probe was handled. A later fatal loop was at another PC.
+        "none": [s("[fault-stuck]", "a repeated fault inside a system call with a __TRY", "the call fails each time",
+                   since_launch=True)],
         "reason": "The game probes memory in a loop the way Windows allows, and BCD's own loop guard ended its thread. From build 630 such a "
                   "probe simply fails, as on Windows. Update BCD.",
         "evidence": ["mighty-no-9-readprocessmemory-2026-11-02 (Send Log DT9961, build 626; Outlast 92JTXE, KT2K8F; Satisfactory GEZ8HT)",
-                     "tests/host/check-syscall-fault-loop.py"],
+                     "tests/host/check-syscall-fault-loop.py", "broforce-guarded-probe-unrelated-fault-2026-12-02 (Send Log 5P0SQQ)"],
     },
     {
         "id": "bus-handler-wild-lr",
@@ -11582,9 +12468,24 @@ RULES = [
         # this off a failure of the first instance (exe-window-fixed-base's). "none": a spawn swap already redirects it.
         "all": [s("failed to create main module", "c0000018"), s("gets the window", "[exe-window]"), s("NtCreateUserProcess: image=", "cmdline=", " -")],
         "none": [s("[spawn-swap]", "starts as", "(command line")],
-        "reason": "The game's program started a second copy of itself, and BCD cannot yet load two copies of the same program side by side (it "
-                  "must sit at one fixed address). No setting changes that.",
-        "evidence": ["deltarune-second-copy-2026-10-31 (Send Log PZQGPS, build 625; 035KD6 574, 4HGMS7 579, QHSYEW 611)"],
+        "reason": "A program started another executable that needed a fixed address BCD was already using in this session. The new executable could not start.",
+        "evidence": ["deltarune-second-copy-2026-10-31 (Send Log PZQGPS, build 625; 035KD6 574, 4HGMS7 579, QHSYEW 611)",
+                     "fixed-address-launcher-child-2026-11-29 (Send Log S1A4KZ, different child executable)"],
+    },
+    {
+        "id": "darksiders-warmastered-vulkan-off",
+        "lines": ["vulkan = moltenvk"],
+        "priority": 2,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("NtCreateUserProcess: image=", "darksiders1.exe", since_launch=True),
+                s("[winios-vk] Vulkan is off for this session", since_launch=True),
+                s("[guest-log]", "VK_KHR_win32_surface", "required but not supported", since_launch=True),
+                s("[guest-log]", "Couldn't create vulkan instance", "VK_ERROR_INCOMPATIBLE_DRIVER", since_launch=True)],
+        "none": [s("Vulkan is on for this session", since_launch=True)],
+        "reason": "Darksiders Warmastered Edition could not open its Vulkan surface with Vulkan disabled. The line enables BCD's experimental "
+                  "MoltenVK driver for this game.",
+        "evidence": ["darksiders-warmastered-vulkan-off-2026-12-02 (Send Log EMDNBH, build 724)", "docs/VULKAN.md"],
     },
     {
         "id": "vulkan-instance-incompatible-driver",
@@ -11595,8 +12496,8 @@ RULES = [
         # Round 630 (agent G1 S9; Darksiders Warmastered Edition 01XE9K, build 626; WF6CDG the same): the game starts its Vulkan renderer and
         # vkCreateInstance fails (Wine is built without Vulkan support), in the game's own log as mirrored by [guest-log].
         "all": [s("Couldn't create vulkan instance", "[guest-log]"), s("VK_ERROR_INCOMPATIBLE_DRIVER")],
-        "reason": "The game starts its Vulkan renderer, and BCD has no Vulkan driver yet, so the game stops at its own 'Unable to initialize "
-                  "graphics subsystem' box. If the game has a Direct3D mode (a launcher option, a setting or a start option), use that.",
+        "reason": "The game could not create its Vulkan renderer and stopped at its graphics initialization box. If the game offers a Direct3D "
+                  "mode, that is another launch option.",
         "evidence": ["darksiders-warmastered-vulkan-2026-11-02 (Send Log 01XE9K, build 626)", "docs/OPENGL.md Phase 4"],
     },
     {
@@ -12080,6 +12981,33 @@ RULES = [
                      "tests/host/check-arena-guard.py", "tests/host/check-fex-thread-init-nomem.py"],
     },
     {
+        "id": "fex-no-arena-small-address-map",
+        "lines": [],
+        "noFix": True,
+        "priority": 3,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        # Round 714 (agent S1 S35; KXK1MJ: an iPhone XR's 13 GB map; KDP7SA: an install without the increased memory limit, 454 GB; and 3E13MW, 5X5G4K,
+        # 8RKH8J, XCMD9J in the archive): the emulator's arena could not be reserved, so its first fault is not a fault inside a working emulator.
+        "all": [s("[fex-arena] ml774 NO ARENA RESERVED")],
+        "reason": "BCD could not reserve address space for the emulator itself, so no program can start on this install. If the install lacks the "
+                  "increased memory limit, add it with GetMoreRam (with SideStore or LiveContainer), or sign BCD with a paid developer account. A device "
+                  "whose address space is this small (an iPhone XR, 13 GB) cannot run BCD's Windows programs.",
+        "evidence": ["fex-no-arena-kdp7sa-2026-11-24 (Send Log KDP7SA, build 712)", "KXK1MJ (712), 3E13MW, 5X5G4K, 8RKH8J, XCMD9J"],
+    },
+    {
+        "id": "fex-arm64ec-lookup-cache-allocation-failed",
+        "lines": [],
+        "fixedIn": 725,
+        "priority": 2,
+        "all": [s("[nt-fail]", "NtAllocateVirtualMemory", "status=c0000017", "size=0x200000", since_launch=True),
+                s("[vname] FEXMem_Lookup_L1 0x0..0x200000", since_launch=True),
+                s("[fex-fault]", "libarm64ecfex.dll", "fault-addr=0x0 ", since_launch=True)],
+        "reason": "FEX ran out of address space for a thread's lookup cache and accessed the failed allocation. Build 725 reports "
+                  "the thread-start error through its normal cleanup path. The space needed by the game still depends on the device's map.",
+        "evidence": ["hello-neighbor-fex-lookup-cache-2026-12-02 (Send Logs 6B94JR and H2RYYM, build 724)",
+                     "tests/host/check-fex-lookup-cache-nomem.py"],
+    },
+    {
         "id": "fex-runtime-fault",
         "lines": [],
         "noFix": True,
@@ -12094,6 +13022,7 @@ RULES = [
         # while a process ended ("pc=libarm64ecfex.dll+0x1123c4 ... fault-addr=0x0", about 50 times): noise after the session's own end, which
         # keeps its own verdict. From build 626 the handler passes such an exception on to Wine (tools/patch-fex-ios-ec-teardown-ctx.py).
         "none": [s("[fex-fault] pc=libarm64ecfex.dll+0x1123c4"),
+                 s("[fex-arena] ml774 NO ARENA RESERVED"),   # round 714 (agent S1 S35): fex-no-arena-small-address-map
                  # Night round 2026-11-11 (W-FEX; X1 S3 / T3 S6: TSGVTP, 06A8JF, 66HYF7, BS6583, JCW9Q0, Z40K5X, QTDFHP, RBCWQH, A3ZNFE): the fault at
                  # address 0xf0 in InvalidateAlignedInterval after NtTerminateProcess(0) is the emulator's teardown noise after the session's own end (the
                  # exit thread freed memory after the context object was gone; tools/patch-fex-ios-process-term.py, build 652). It must not hide a memory
@@ -12166,10 +13095,12 @@ RULES = [
         # Only where DirectDraw is in play (Wine's ddraw linked in): a Direct3D 11 game whose helper merely probed wined3d (Deadlock KT6WC9)
         # must not get it.
         "all": [s("Failed to get a GL context", "err:d3d:wined3d_adapter_gl_init"), s("MADEIRA_OPTIN_DLLS: ddraw")],
+        "any": [s("[bcd] library launch Call of Duty Modern Warfare 2:"), s("Load module iw4sp.exe")],
         "none": [s("Disabling 3D support")],
         "reason": "A part of the game started Wine's Direct3D or DirectDraw layer, which needs OpenGL, and BCD has none; the line gives that "
                   "layer an adapter without 3D (DirectDraw surfaces only), enough for a game that only asks DirectDraw what the display can do.",
-        "evidence": ["modern-warfare-2-ddraw-no-gl-2026-10-30 (Send Log ZBV04T, build 623)", "PVRRTB (build 600)"],
+        "evidence": ["modern-warfare-2-ddraw-no-gl-2026-10-30 (Send Log ZBV04T, build 623)", "PVRRTB (build 600)",
+                     "watch-dogs-helper-gl-not-game-failure-2026-11-29 (Send Log JMCCKF, no match)"],
     },
     {
         "id": "cyberpunk-huge-reserve-half",
@@ -12342,8 +13273,202 @@ RULES = [
                      "runonce-stale-waiter-keyed-event (Control, Slay the Spire 2: the 64-bit twin)"],
     },
     {
+        "id": "sonic-generations-missing-graphics-config",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module SonicGenerations.exe", since_launch=True),
+                s("[msgbox-origin]", "No valid Graphics Configuration File found, please run the Configuration Tool and Save.", since_launch=True)],
+        "reason": "Sonic Generations could not read a valid graphics configuration. Run the game's Configuration Tool, save the settings, then start the game again.",
+        "evidence": ["sonic-generations-missing-graphics-config-2026-11-29 (Send Log REEQ39, build 721)"],
+    },
+    {
+        "id": "sonic-generations-missing-cpkredir",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("import_dll Library cpkredir.dll (which is needed by", "SonicGenerations.exe", "not found", since_launch=True),
+                s("loader_init Importing dlls for", "SonicGenerations.exe", "failed, status c0000135", since_launch=True)],
+        "reason": "The installed Sonic Generations executable requires cpkredir.dll and Windows could not find it. Verify the game's installation and restore any missing files through its original source.",
+        "evidence": ["sonic-generations-missing-cpkredir-2026-11-29 (Send Log Q35872, build 721)"],
+    },
+    {
+        "id": "pointer-lock-denied-full-size-scene",
+        "lines": [],
+        "noFix": True,
+        "evaluateWhenRan": True,
+        "ranOnly": True,
+        "priority": 54,
+        "all": [s("[hwinput] pointer lock installed on", since_launch=True),
+                s("[hwinput] pointer lock requested but not granted by iPadOS", "full size)", since_launch=True)],
+        "reason": "iPadOS did not grant native pointer lock. The scene and the screen had the same size. A log with the mouse connection and the first failed lock request can help identify the cause.",
+        "evidence": ["pointer-lock-denied-full-size-scene-2026-11-29 (Send Log TK4FS0, build 721)"],
+    },
+    {
+        "id": "hedgemodmanager-desktop-runtime-missing",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module HedgeModManager.exe", since_launch=True),
+                s("You must install .NET Desktop Runtime to run this application.", "Architecture: x64", since_launch=True),
+                s("NtTerminateProcess", "exit_code=0x80008083", since_launch=True)],
+        "reason": "HedgeModManager could not find its Windows .NET Desktop Runtime. Check the required version in the application's runtimeconfig.json and install Microsoft's matching x64 Desktop Runtime in the same Windows environment.",
+        "evidence": ["hedgemodmanager-desktop-runtime-missing-2026-11-29 (Send Log 7QAAM4, build 721)"],
+    },
+    {
+        "id": "graphics-profile-setup-interrupted",
+        "lines": [],
+        "noFix": True,
+        "priority": 9,
+        "maxStage": 0,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[launch-step] d3d9-x64 begin", since_launch=True)],
+        "none": [s("[launch-step] game-setup begin", since_launch=True), s("[phase] spawn:", since_launch=True),
+                 s("[jit-pool] request A:", since_launch=True)],
+        "reason": "The log stops while BCD is preparing the game's graphics profile, before Wine starts. The iOS termination report or a complete next launch is needed to find the cause.",
+        "evidence": ["graphics-profile-setup-interrupted-2026-11-29 (Send Log 2NC3EH, build 721; also 6YWDWV, F2JD0E, FN4APJ, KQ907K, XX7FET, 5QGCRV and XZE9DW)"],
+    },
+    {
+        "id": "wine-server-launcher-reply-destination-fault",
+        "lines": [],
+        "noFix": True,
+        "priority": 11,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module Innocent Witches Launcher.exe", since_launch=True),
+                s("[Wine FATAL] read_reply_data:", "errno=14", since_launch=True)],
+        "reason": "The launcher stopped when Wine could not copy a server reply to its destination buffer. The next log can distinguish the reply header from its payload and show the destination's range.",
+        "evidence": ["wine-server-launcher-reply-destination-fault-2026-11-29 (Send Log CYFVDB, build 721)"],
+    },
+    {
+        "id": "f1-2014-nls-10000-missing",
+        "lines": [],
+        "noFix": True,
+        "priority": 23,
+        "outcomes": ["exited-early"],
+        "all": [s("Load module F1_2014.exe", since_launch=True),
+                s("[madeira-env] game MADEIRA_NLS_EXTRA=1", since_launch=True),
+                s("[nls-missing] code page 10000 has no table", since_launch=True),
+                s("[session] length=", "play=0s frames=0", since_launch=True)],
+        "reason": "F1 2014 requested code page 10000 even though extra tables were already enabled. BCD has no bundled table for it. The log does not identify what made the game quit.",
+        "evidence": ["f1-2014-nls-10000-missing-2026-11-29 (Send Log RFP682, build 721)"],
+    },
+    {
+        "id": "pes2019-entry-instruction-smc",
+        "lines": ["env.FEX_SMCCHECKS = full"],
+        "priority": 12,
+        "outcomes": ["crashed"],
+        "all": [s("[main-exe] open_dll_file", "PES2019.exe", since_launch=True),
+                s("[madeira-env] game FEX_MULTIBLOCK=0", since_launch=True),
+                s("[rwx-fault]", "'.xtls'", "trap: OFF", since_launch=True),
+                s("Invalid instruction in entry block:", since_launch=True),
+                s("[guest-ctx]", "rva=0xbad810a", since_launch=True),
+                s("NtTerminateProcess(", "exit_code=0xc0000005", since_launch=True)],
+        "none": [s("[madeira-env] game FEX_SMCCHECKS=", since_launch=True)],
+        "reason": "PES 2019 failed at the same translated-code location with single-block translation already in use. Try full "
+                  "self-modifying-code checks to see whether code translation can proceed.",
+        "evidence": ["pes2019-entry-instruction-smc-2026-12-02 (Send Logs 372SK5 and V42A9N, build 724)", "QMMX8Q and QNC59P (build 712)"],
+    },
+    {
+        "id": "pes2013-installation-required",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[msgbox-origin]", "Pro Evolution Soccer 2013 has not been installed.", since_launch=True)],
+        "reason": "Pro Evolution Soccer 2013 says its installation is incomplete. Complete or repair the game's original installation in this Windows environment and start it again.",
+        "evidence": ["pes2013-installation-required-2026-11-29 (Send Log WJA1Z9, build 721)"],
+    },
+    {
+        "id": "mania-mod-manager-missing-common-assembly",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Mono: The following assembly referenced from", "ManiaModManager.exe could not be loaded", since_launch=True),
+                s("Assembly:", "ModManagerCommon", since_launch=True),
+                s("System.IO.FileNotFoundException", "Could not load file or assembly 'ModManagerCommon", since_launch=True)],
+        "reason": "Mania Mod Manager could not load ModManagerCommon. Restore the files from the same release of the original manager and run it again.",
+        "evidence": ["mania-mod-manager-missing-assembly-2026-12-02 (Send Log K6MNGE, build 724)"],
+    },
+    {
+        "id": "sa2modmanager-missing-common-assembly",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module SA2ModManager.exe", since_launch=True),
+                s("Assembly:", "ModManagerCommon", since_launch=True),
+                s("The assembly was not found in the Global Assembly Cache", since_launch=True),
+                s("function:prepare_run_main", "SA2ModManager.Program", since_launch=True)],
+        "reason": "SA2 Mod Manager could not load its ModManagerCommon assembly. Restore the complete mod manager installation from its original distribution and run it again.",
+        "evidence": ["sa2modmanager-missing-common-assembly-2026-11-29 (Send Log THPEF5, build 721)"],
+    },
+    {
+        "id": "setup-source-path-not-found",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[msgbox-origin]", "Path not fpund.", since_launch=True),
+                s("[session] length=", "play=0s frames=0", "game=setup", since_launch=True)],
+        "reason": "The installer stopped at its own file path error. Verify it can still reach the original installation files and rerun setup.",
+        "evidence": ["setup-source-path-not-found-2026-11-29 (Send Log YKP297, build 686)"],
+    },
+    {
+        "id": "jackbox12-direct-start-steam-init",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "session": "library",
+        "all": [s("[bcd] library launch The Jackbox Party Pack 12.exe:", since_launch=True),
+                s("ERROR: Failed to initialize Steam", since_launch=True)],
+        "reason": "The Jackbox Party Pack 12 could not initialize Steam when its executable started directly. For the Steam version, sign in and launch the owned game from the BCD Dock library.",
+        "evidence": ["jackbox12-direct-start-steam-init-2026-11-29 (Send Log 8P1B4P, build 712)"],
+    },
+    {
+        "id": "ultimate-spider-man-dxvk-missing-vulkan-proc",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module USM.exe", since_launch=True), s("DXVK: v", since_launch=True),
+                s("Vulkan: vkGetInstanceProcAddr not found", since_launch=True),
+                s("[x86-fault]", "(d3d9.dll+", "call that went where no code is", since_launch=True)],
+        "reason": "Ultimate Spider-Man's Direct3D 9 wrapper loaded DXVK, which could not find a Vulkan entry point. Verify the source of that wrapper. If it was installed separately, try your original game setup without it.",
+        "evidence": ["ultimate-spider-man-dxvk-missing-vulkan-proc-2026-11-29 (Send Log CYBFWT, build 721)"],
+    },
+    {
+        "id": "xemu-zink-geometry-shader-limit",
+        "lines": [],
+        "noFix": True,
+        "priority": 7,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module xemu.exe", since_launch=True),
+                s("maximum output vertices (3) exceeds GL_MAX_GEOMETRY_OUTPUT_VERTICES", since_launch=True),
+                s("_wassert", "GL shader compilation failed", "nv2a/pgraph", since_launch=True)],
+        "reason": "xemu started its OpenGL context and then failed to compile a geometry shader on this graphics backend. BCD would need support for that shader capability to run this path.",
+        "evidence": ["xemu-zink-geometry-shader-limit-2026-11-29 (Send Log MM1KH3, build 712)"],
+    },
+    {
+        "id": "sims3-launcher-base-game-install",
+        "lines": [],
+        "noFix": True,
+        "priority": 16,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module Sims3Launcher.exe", since_launch=True),
+                s("[msgbox-origin]", "Unable to start. Please reinstall the base game.", since_launch=True)],
+        "reason": "The Sims 3 Launcher reported a problem with the base game installation and closed. Verify the base game "
+                  "files through the store you installed them from, then try the launcher again.",
+        "evidence": ["sims3-launcher-base-game-install-2026-11-29 (Send Log RS6H0P, build 721)"],
+    },
+    {
         "id": "wow-window-min-free-gb",
         "lines": ["env.MADEIRA_WOW_MIN_FREE_GB = 2"],
+        "wowFreeVAMinMB": 6144,
         # Before x64-image-nocopy and the pool rules (10, 11): in D0BTY0 the window refusal (L41847) and the boot failure come first; the
         # pool's EXHAUSTED lines (L57845 on) are the launcher retrying the game afterwards.
         "priority": 9,
@@ -12358,7 +13483,8 @@ RULES = [
         # boot-stage line; 6,488 and 6,417 MB were free, so 4,096 MB plus the line's 2 GB fit.
         "any": [s("BOOT FAILED at stage 'guest-window-reserve'"), s("[wow-window] main-process reserve FAILED")],
         # Round 626 (agent R S8): not after a c0000096 (RDR1: the refusal is the Launcher's dllhost.exe after the game died).
-        "none": [s("[device] address-map=", "increased-memory=0"), s("Unhandled exception code c0000096")],
+        "none": [s("[device] address-map=", "increased-memory=0"), s("Unhandled exception code c0000096"),
+                 s("[wow-window] ml668 no 4 GB piece")],
         "reason": "A 32-bit program was refused its 4 GB address window because less than 8 GB of address space would have been left; the "
                   "line allows it with 2 GB left.",
         "evidence": ["gta-iv-wow-window-min-free-2026-10-23 (Send Log D0BTY0, build 592)", "R30A6C (build 592), HXQWMH (build 614)",
@@ -13224,7 +14350,9 @@ RULES = [
         "lines": ["env.FEX_MULTIBLOCK = 0"],
         "priority": 61,
         "noRetry": True,
-        "outcomes": ["crashed", "exited-early"],   # Y3DN0Z: the faults are handled, the game sits at its start and the player closes it
+        # Y3DN0Z: the faults are handled, the game sits at its start and the player closes it. Round 714 (M2 S1): the sessions of 686/712 are
+        # scored "hung" (the player says it froze).
+        "outcomes": ["crashed", "exited-early", "hung"],
         "maxStage": 3,
         # Round 660 (M073, agent G3 S9; Hitman: Blood Money Y3DN0Z, build 653): the exe's packer stub runs twice and the second run reads a 4 MB window
         # that never came into being (0x7c2e6df0 at EIP 0x009c7770, the same address in every start). Whether the second run is the emulator's
@@ -13236,6 +14364,125 @@ RULES = [
                   "emulator translate the game's code one block at a time (slower); if the game stops at the same place, nothing in BCD's settings "
                   "is known to change it.",
         "evidence": ["hitman-blood-money-packer-y3dn0z-2026-11-11 (Send Log Y3DN0Z, build 653)", "JP5NZQ (614), ZVQSNK (625)"],
+    },
+    {
+        "id": "dxmt-hang-fresh-set",
+        "lines": ["env.MADEIRA_DXMT_FRESH = 1"],
+        "priority": 23,
+        "noRetry": True,
+        # a line rule never speaks for a session scored ran (AutoTuneCore: evaluateWhenRan is for noFix/fixedIn rules): the hung and killed starts get it;
+        # the rows (resident-evil-7) carry it for the rest
+        "outcomes": ["hung", "crashed", "exited-early"],
+        # Round 714 (agent D1 S2; Witcher 3 0DXDPE, 2MTTPH, CT0AQ6, S3FFJ5; Devil May Cry 5 36MCH0, S0B63S, 8P6BXA, DYBYZS; RE7 2BFAP2, 35J23F; a player's
+        # Discord report: MADEIRA_DXMT_FRESH = 1 cured RE7's freeze): the 64-bit DXMT that ships has the tessellation/geometry draw-batch kernel that never
+        # ends (dxmt_command.metal, pin commit 2d33bb1); the fresh set built from the pin has the fix. "Device error at frame" is DXMT's own text, so a
+        # madeira-d3d12 game never gets the line; it only changes which DXMT DLLs the game loads, and auto-tune keeps it only when the start is better.
+        "all": [s("Device error at frame"), s("kIOGPUCommandBufferCallbackError")],
+        "any": [s("Caused GPU Hang Error"), s("kIOGPUCommandBufferCallbackErrorInnocentVictim", count=4)],
+        # The heavy games (GTA V, RDR2, ...) keep their own GPU-reset verdict (gpu-reset-lower-graphics-settings, the same session markers): their
+        # rows already pick DXMT's source DLLs, and mixing in the fresh set is not tried on a device.
+        "none": [s("[WineProc] MADEIRA_DXMT_FRESH=1:"), s("[madeira-env] game MADEIRA_DXMT_FRESH=")]
+                + [s("Session log: logs/" + exe + "-") for exe in HEAVY_GAME_PROGRAMS] + [s("Steam game " + exe + ":") for exe in HEAVY_GAME_PROGRAMS]
+                + [s("library launch " + title + ":") for title in HEAVY_GAME_TITLES],
+        "reason": "The GPU hung while the game was drawing. The next start runs BCD's newer Direct3D 11 translation layer, which fixes one known cause of "
+                  "this. If it still happens, send the log.",
+        "evidence": ["witcher3-gpu-hang-2026-11-22 (Send Log 0DXDPE, build 686; also 2MTTPH, CT0AQ6, S3FFJ5)", "RE7 2BFAP2, DMC5 36MCH0 (712)",
+                     "Discord 2026-11-24: RE7's freeze gone with env.MADEIRA_DXMT_FRESH = 1"],
+    },
+    {
+        "id": "packer-stub-double-init-smc-full",
+        "lines": ["env.FEX_SMCCHECKS = full"],
+        "priority": 62,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early", "hung"],
+        "maxStage": 3,
+        # Round 714 (M2 S1; Hitman: Blood Money 3JPY0H, TZ96M6, AC6M6P, HA8TRP, TNBM9K, Y8A5PY, QX8FVW, build 686, and E8BSR5, 35AG3G, build 712, iPhone18,2):
+        # FEX_MULTIBLOCK = 0 did not change the stop (the same fault at the same EIP in every start). The packer stub runs a second time from a stale
+        # translation of the entry block (its 16 KB host page cannot be write-protected); FEX's full check compares every instruction with its bytes.
+        "all": [s("[x86-fault] #1 a 32-bit guest faulted", "0x7c2e6df0", "HitmanBloodMoney.exe+0x5c7770"), s("[madeira-env] game FEX_MULTIBLOCK=0")],
+        "none": [s("[madeira-env] game FEX_SMCCHECKS=")],
+        "reason": "Hitman: Blood Money's start-up code (its packer) ran a second time from a translation of the old code and read memory that does not exist. "
+                  "The line makes BCD's translator check every instruction against the program's current bytes (slower); if the game stops at the same place, "
+                  "nothing in BCD's settings is known to change it.",
+        "evidence": ["hitman-blood-money-packer-smc-full-2026-11-22 (Send Log 3JPY0H, build 686)", "TZ96M6, E8BSR5 (712)"],
+    },
+    {
+        "id": "d3d12-metal-src1-later-target-assert",
+        "lines": [],
+        "fixedIn": 715,
+        "priority": 20,
+        "outcomes": ["crashed"],
+        # Round 714 (M1 S1; Cyberpunk 2077 D1DGGH, 5DE5T4, DNXJPE, B2RSK8, M4Y4B4, P85MWH, build 712, iPhone19,7): Metal asserts on a SRC1 blend factor on a
+        # colour target other than 0 (D3D12 copies RT0's blend to every target when IndependentBlendEnable is 0). madeira_d3d12.c mad_rp_neutralise_src1.
+        "all": [s("failed assertion `Render Pipeline Descriptor Validation"),
+                s("Dual source blending is used in combination with multiple render targets")],
+        "reason": "The game asked for a blend that reads the pixel shader's second colour on a render target other than the first, and Metal ends the "
+                  "whole process for such a pipeline. From build 715 BCD builds that pipeline without that blend. Update BCD.",
+        "evidence": ["cyberpunk-metal-src1-later-target-2026-11-23 (Send Log D1DGGH, build 712; also 5DE5T4, DNXJPE, B2RSK8, M4Y4B4, P85MWH)",
+                     "tests/host/check-d3d12-src1-later-targets.py"],
+    },
+    {
+        "id": "wow-ex-noceiling-outside-window",
+        "lines": [],
+        "fixedIn": 715,
+        "priority": 7,
+        "noRetry": True,
+        "outcomes": ["crashed"],
+        # Round 714 (G1 S1; The Binding of Isaac: Repentance+ WVTJ39, EYBPCX, build 712, both round-707 keys in force): mimalloc's VirtualAlloc2 names no
+        # ceiling, wow64 passes the guest's block on as it is, and the keys' branches (which need a ceiling) never ran: the 1 GB Lua reserve and the 4 MB
+        # segments were placed outside the 32-bit window. Build 715 gives such a request the guest ceiling ([wow-inside] r714).
+        "all": [s("[madeira-env] game MADEIRA_WOW_ALLOC_INSIDE=1"), s("[jumbo-wow] r652 #1", "size=0x40000000", " inside=0 guest-visible=0x"),
+                s("[x86-fault] #1 a 32-bit guest faulted", "isaac-ng.exe+0x")],
+        "none": [s("[wow-inside] r714")],
+        "reason": "The 32-bit game was handed memory outside the part of the address space it can reach and crashed: its memory requests name no upper "
+                  "limit, and BCD's setting for it only looked at requests that name one. Build 715 gives such requests memory inside the game's own part. "
+                  "Update BCD.",
+        "evidence": ["isaac-repentance-noceiling-2026-11-23 (Send Log WVTJ39, build 712)", "EYBPCX (712), FWN9ZF and ASYB2E (712)",
+                     "tests/host/check-wow-ex-noceiling.py"],
+    },
+    {
+        "id": "galaxy-sdk-blocks-main-thread",
+        "lines": [],
+        "noFix": True,   # the line is not a catalog key: the list row (stardew-valley v3) carries it; another game's player adds it by hand
+        "priority": 25,
+        "outcomes": ["hung", "exited-early"],
+        # Round 714 (agent G2 S11; Stardew Valley 28ZPFC, MDTVRT, E6HVJG, M4V559, Z1VARA): the game's main thread waits inside the GOG Galaxy SDK (no Galaxy
+        # client) after its first frame; the one run that played (BDPYYK) had Galaxy64.dll fail to load.
+        "all": [s("[thread-sample]", "Galaxy64.dll+0x"), s("[winios-gl] ml1341 no GL present for")],
+        "none": [s("[madeira-env] game WINEDLLOVERRIDES="), s("Loading library Galaxy64.dll", "failed (error c0000017)")],
+        "reason": "The game stopped on a call into GOG Galaxy's online library, which waits for a Galaxy program that is not here. Adding "
+                  "env.WINEDLLOVERRIDES = galaxy64= to the game's settings switches that library off for this game (it then runs without GOG's "
+                  "online features); Stardew Valley's recommended settings have it from build 715.",
+        "evidence": ["stardew-galaxy64-blocks-2026-11-24 (Send Log 28ZPFC, build 712)", "BDPYYK (the one run: Galaxy64.dll failed to load)"],
+    },
+    {
+        "id": "epic-host-start-lost-eos64-played",
+        "lines": ["env.BCD_EPIC_HOST_START = 1"],
+        "priority": 14,
+        "noRetry": True,
+        "outcomes": ["crashed"],
+        # Round 714 (agent G2 S5; MudRunner S3A2NP, BR12YM, build 712): EOSSDK-Win64 loaded, the signed start announced (host=1) but no host ran
+        # ("[bcd-host] no report"); the game played 13-17 s and ended on an access violation after EOS refused its empty credentials.
+        "all": [s("Load module EOSSDK-Win64-Shipping.dll"), s("[epic-launch] start", "host=1"), s("[bcd-host] no report"), s("Exception: Code: C0000005")],
+        "none": [s("[epic-launch] host start held")],
+        "reason": "The Epic game uses Epic's online services and ended in a fault; BCD meant to start it through its sign-in helper but did not, and the "
+                  "line makes the start go through it.",
+        "evidence": ["mudrunner-epic-host-lost-2026-11-23 (Send Log S3A2NP, build 712; also BR12YM)", "tests/host/check-epic-host-hold.py (build 598)"],
+    },
+    {
+        "id": "nvapi-initialize-never-answered",
+        "lines": [],
+        "noFix": True,
+        "evaluateWhenRan": True,
+        "outcomes": ["hung", "exited-early", "crashed"],
+        "priority": 28,
+        # Round 714 (M2 S7; Batman: Arkham Knight E874ZD, 09S4HT, 8P4FZX, build 712, iPad13,16): the game's first NvAPI_Initialize (BCD's nvapi64.dll) never
+        # returns: no "NvAPI_Initialize ->" result line (every log that played has one), no Direct3D 11 device, no frame in 10 minutes.
+        "all": [s("[nvapi] query 0x0150e828 NvAPI_Initialize"), s("detach-wait: presents=0 running=1 elapsed=120s")],
+        "none": [s("NvAPI_Initialize ->")],
+        "reason": "The game asked BCD's NVIDIA stand-in whether an NVIDIA card is present and the answer never came back, so the game never started drawing. "
+                  "No setting is known to change this yet; send the log (Settings > Send log).",
+        "evidence": ["batman-arkham-knight-nvapi-initialize-never-answered-2026-11-24 (Send Log E874ZD, build 712; also 09S4HT, 8P4FZX)"],
     },
     {
         "id": "sf6-demo-protected-block-multiblock0",
@@ -13356,6 +14603,20 @@ RULES = [
         "evidence": ["mechstermination-force-root-signature-38-2026-11-16 (Send Log CV5ZG0, build 665)"],
     },
     {
+        "id": "dock-device-notification-unregister",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = sechost"],
+        "priority": 35,
+        "noRetry": True,
+        "session": "dock",
+        "all": [s("[phase] spawn:", "re9.exe", since_launch=True),
+                s("[dock-report] launch-game-ended=1", since_launch=True),
+                s("[mach_exc] pc PE: sechost.dll+0x18098", since_launch=True)],
+        "none": [s("MADEIRA_OPTIN_DLLS: sechost.dll -> sechost-optin.dll", since_launch=True)],
+        "reason": "BCD Dock hit a device-notification cleanup failure after the game ended. The optional Wine "
+                  "library checks that a handle is still registered before removing it.",
+        "evidence": ["re9-dock-device-notification-unregister-2026-11-30 (Send Logs 1TEH2E, MRC6VV and SJKFH7, build 721)"],
+    },
+    {
         "id": "dock-host-crash-at-shutdown",
         "lines": [],
         "fixedIn": 668,
@@ -13375,6 +14636,24 @@ RULES = [
                   "session never closed. From build 668 BCD ends the session when that happens: update BCD.",
         "evidence": ["enshrouded-dock-host-crash-2026-11-16 (Send Log 0GS36Y, build 665; also 9DE6YV, A0BJFQ, WF49CA, 7Q88YK)",
                      "2KWYNH (Exo7), W2N8NY and PQZRPX (Dressmaker)", "tests/host/check-dock-game-end.py"],
+    },
+    {
+        "id": "dock-host-crash-after-clean-game-exit",
+        "lines": [],
+        "fixedIn": 723,
+        "session": "dock",
+        "priority": 11,
+        "evaluateWhenRan": True,
+        # Round 722 (43K3DK): the game played for 295 seconds and returned status zero. Dock recorded game-over and
+        # shutdown-begin, then its host faulted before reporting completion. The older 668 fix only handled failed game exits.
+        "all": [s("[session] length=", "partial=1", "game=Reignbreaker"),
+                s("[dock-report] launch-game-ended=1"), s("[dock-report] launch-host-result=0"),
+                s("[dock-report] shutdown-begin="), s("[mach_exc] pc PE: sechost.dll+0x18098")],
+        "none": [s("[dock-clean-end]"), s("[dock-report] probe-result="), s("[frontend] returned to library")],
+        "reason": "The game finished normally and the Dock host crashed while shutting down. From build 723 BCD returns to "
+                  "the library when the game has ended and the host has stayed down.",
+        "evidence": ["reignbreaker-dock-crash-after-clean-exit-2026-11-29 (Send Log 43K3DK, build 721)",
+                     "tests/host/check-dock-game-end.py"],
     },
     {
         "id": "dock-offline-by-jit-shortcut",
@@ -13747,6 +15026,19 @@ RULES = [
         "evidence": ["wolverine-physx-loader-missing-maphec-2026-11-16 (Send Log MAPHEC, build 665)"],
     },
     {
+        "id": "persona-3-reload-fex-self-wait",
+        "lines": [],
+        "noFix": True,
+        "priority": 5,
+        "outcomes": ["hung"],
+        "all": [s("[session-log] Steam game P3R.exe:", since_launch=True),
+                s("E A8 [fexlock] STUCK write-wait", "tid=00a8 depth=1461", count=2, since_launch=True),
+                s("[madeira-env] game FEX_SMCCHECKS=full", since_launch=True)],
+        "reason": "Persona 3 Reload stopped with a FEX thread waiting on the write lock it already held. Full code checks were active. "
+                  "The nested lock acquisition needs to be traced before changing the synchronization.",
+        "evidence": ["persona-3-reload-fex-self-wait-2026-12-02 (Send Logs GXE8CJ and Z9GZW9, build 724)"],
+    },
+    {
         "id": "fex-lock-self-wait-smc",
         "lines": [],
         "noFix": True,
@@ -13850,6 +15142,33 @@ RULES = [
                   "next to a 64-bit game; the launcher then quit. From build 668 BCD has a command interpreter built for this case. Update BCD.",
         "evidence": ["quantum-break-ec-native-cmd-b4trec-2026-11-16 (Send Log B4TREC, build 665; also EC9Y8N, FVJKYE, PA5TPA)",
                      "tools/build-wine-extra-dlls.sh (cmd.exe for ARM64EC sessions)"],
+    },
+    {
+        "id": "mafia-de-epic-launcher-mscms-missing",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = mscms"],
+        "priority": 7,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("[epic-launch] start"),
+                s("System.DllNotFoundException: mscms.dll", since_launch=True),
+                s("OpenColorProfile", since_launch=True), s("EpicLoadPage", since_launch=True),
+                s("[session]", "play=0s frames=0", "game=Mafia: Definitive Edition", since_launch=True)],
+        "none": [s("MADEIRA_OPTIN_DLLS: mscms.dll -> mscms-optin.dll", since_launch=True)],
+        "reason": "Mafia: Definitive Edition's launcher could not load the Windows colour-management library while opening its Epic page. BCD can try linking the optional Wine library for this game.",
+        "evidence": ["mafia-de-epic-launcher-mscms-missing-2026-11-29 (Send Log E22TFS and HDNCRW, same session, build 721)"],
+    },
+    {
+        "id": "eglantine-qt-qwindows-missing-mscms",
+        "lines": ["env.MADEIRA_OPTIN_DLLS = mscms"],
+        "priority": 10,
+        "noRetry": True,
+        "outcomes": ["crashed", "exited-early"],
+        "all": [s("Load module eglantine.exe", since_launch=True),
+                s("import_dll Library mscms.dll (which is needed by", "qwindows.dll", "not found", since_launch=True),
+                s("Could not load the Qt platform plugin", "windows", since_launch=True)],
+        "none": [s("MADEIRA_OPTIN_DLLS: mscms.dll -> mscms-optin.dll", since_launch=True)],
+        "reason": "Eglantine's Qt Windows plugin could not load the colour-management library mscms.dll. BCD can try linking the optional Wine library for this game.",
+        "evidence": ["eglantine-qt-qwindows-missing-mscms-2026-11-29 (Send Log 4XX9JG, build 721)"],
     },
     {
         "id": "air-runtime-msi-mscms",

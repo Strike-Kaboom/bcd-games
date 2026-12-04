@@ -1,3 +1,5 @@
+/* Portions copyright 2026 noralstat: multi-argument ExecuteIndirect from CPU-written records (indirect-expand), from
+ * thebcd69/bcd-games pull request #67 (GPL-3.0-only). See THIRD-PARTY-NOTICES.md. */
 /* Portions copyright 2026 spitefulowl and 125hz: code taken from https://github.com/willfaust/Madeira (pull requests #462 and #516)
  * under GPL-3.0-or-later and modified for BCD in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /* Portions copyright 2026 The Porthole authors: code taken from https://github.com/tylerkaska112/Porthole (commit 99ec315, patches 0191 and 0196)
@@ -1359,6 +1361,49 @@ static int mad_rp_drop_dual_source(struct WMTRenderPipelineInfo *rp) {
         }
     }
     return changed;
+}
+/* madeira-bcd (round 714, M1 S1; Cyberpunk 2077 D1DGGH, 5DE5T4, DNXJPE, B2RSK8, M4Y4B4, P85MWH, build 712): Metal's pipeline validation does
+ * not return an error for a SRC1 blend factor on a colour attachment other than 0, it ASSERTS ("validateWithDevice:5101: failed assertion
+ * `Render Pipeline Descriptor Validation` ... color render target(2) is using a blend factor (MTLBlendFactorSource1Color) which can only be used
+ * for render target 0 / Dual source blending is used in combination with multiple render targets") and the game ends. D3D12 hands every
+ * target RT0's blend description when IndependentBlendEnable is 0, and a disabled blend keeps whatever factors the game left in it. A SRC1
+ * factor can only be honoured on target 0, with blending on, when target 0 is the only valid target; anywhere else it is neutralised. Every
+ * pipeline this changes aborts the process today. */
+static int mad_blend_factor_is_src1(enum WMTBlendFactor f) {
+    return f == WMTBlendFactorSource1Color || f == WMTBlendFactorSource1Alpha ||
+           f == WMTBlendFactorOneMinusSource1Color || f == WMTBlendFactorOneMinusSource1Alpha;
+}
+static int mad_color_has_src1(const struct WMTColorAttachmentBlendInfo *c) {
+    return mad_blend_factor_is_src1(c->src_rgb_blend_factor) || mad_blend_factor_is_src1(c->dst_rgb_blend_factor) ||
+           mad_blend_factor_is_src1(c->src_alpha_blend_factor) || mad_blend_factor_is_src1(c->dst_alpha_blend_factor);
+}
+static void mad_color_passthrough(struct WMTColorAttachmentBlendInfo *c) {   /* "no blending" as Metal wants it written */
+    c->blending_enabled = false;
+    c->src_rgb_blend_factor = c->src_alpha_blend_factor = WMTBlendFactorOne;
+    c->dst_rgb_blend_factor = c->dst_alpha_blend_factor = WMTBlendFactorZero;
+}
+static void mad_color_drop_src1(struct WMTColorAttachmentBlendInfo *c) {   /* the round-660 mapping: SRC1 -> ZERO, INV_SRC1 -> ONE */
+    enum WMTBlendFactor *f[4] = { &c->src_rgb_blend_factor, &c->dst_rgb_blend_factor, &c->src_alpha_blend_factor, &c->dst_alpha_blend_factor };
+    unsigned k;
+    for (k = 0; k < 4; k++) {
+        if (*f[k] == WMTBlendFactorSource1Color || *f[k] == WMTBlendFactorSource1Alpha) *f[k] = WMTBlendFactorZero;
+        else if (*f[k] == WMTBlendFactorOneMinusSource1Color || *f[k] == WMTBlendFactorOneMinusSource1Alpha) *f[k] = WMTBlendFactorOne;
+    }
+}
+/* How many targets changed; *first is the first of them. */
+static unsigned mad_rp_neutralise_src1(struct WMTRenderPipelineInfo *rp, unsigned *first) {
+    unsigned i, n = 0, valid = 0;
+    for (i = 0; i < 8; i++) if (rp->colors[i].pixel_format != WMTPixelFormatInvalid) valid++;
+    for (i = 0; i < 8; i++) {
+        struct WMTColorAttachmentBlendInfo *c = &rp->colors[i];
+        if (!mad_color_has_src1(c)) continue;
+        if (!c->blending_enabled || i > 0) mad_color_passthrough(c);   /* blending off, or a target that has no second source */
+        else if (valid > 1) mad_color_drop_src1(c);                    /* target 0 beside a second valid target */
+        else continue;                                                 /* the one honoured case: target 0, blending on, the only target */
+        if (!n && first) *first = i;
+        n++;
+    }
+    return n;
 }
 /* The pipeline as Metal builds it; one second try without the dual-source factors after that one refusal (see above). The first
  * refusal is logged here; err holds the second one's, or nothing when it worked. */
@@ -24718,7 +24763,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
     int has_vd = 0, is_depth;
     static unsigned said_inputs, said_pso;
     struct mad_lzkey lzv, lzp;   /* madeira-bcd pso-lazy-libs */
-    int lz_on;
+    int lz_on, gs_object_library = 0;
     UINT64 dk_vs[2] = { 0, 0 }, dk_ps[2] = { 0, 0 }; int ds_on;   /* madeira-m5 0.1.719 pso-drawn-set: the stages' shader-cache keys */
     int ds_hit = 0, ds_async = 0;   /* madeira-m5 0.1.746: in the drawn set; and built by D3D12PsoAsync instead of here */
     struct mad_gps_probe *gps = mad_gps_probe_cur();   /* madeira-m5 0.1.746: the slow-creation line's split (NULL: not counted, or D3D12PsoAsync) */
@@ -24736,14 +24781,20 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
         if (desc->GS.pShaderBytecode && !mad_bc_is_dxbc(desc->GS.pShaderBytecode, desc->GS.BytecodeLength)) {   /* ml927: geometry-shader pipeline -> converter mesh emulation; ml1147: DXIL only */
             struct madeira_ir_input_layout *L = mad_scratch_calloc(1, sizeof *L);   /* madeira-m5 0.1.717 conv-scratch-heap: freed below, in this call */
             struct mad_convert_opts ov, og;
+            obj_handle_t vertex;
             char gsname[64];
             if (!L) return E_OUTOFMEMORY;
             mad_build_input_layout(desc, p, L);
+            /* Modified by BCD (2026-12-02): a geometry object function has a specialised
+             * entry point. Keep its library and let the mesh pipeline link it with stage-in. */
+            gs_object_library = mad_cfg_int_pe("dxil-gs-object-library", 0) == 1;
             memset(&ov, 0, sizeof ov); ov.gs_emulation = 1; ov.topology = (UINT)desc->PrimitiveTopologyType; ov.layout = L->n ? L : NULL;
+            if (gs_object_library) { ov.lib_only = 1; ov.layout = L; }
             ov.lib2_out = &p->si_lib; ov.vs_output_size = &p->gs_vertex_size; ov.name_out = p->vs_name; ov.name_cap = sizeof p->vs_name;
-            p->vs_fn = mad_convert_stage_opts(d, rs, desc->VS.pShaderBytecode, desc->VS.BytecodeLength, NULL, &p->vs_lib, "VS(gs)",
-                                              vsin, 32, &nvsin, NULL, locs, &nl, &ov);
-            if (p->vs_fn) mad_apply_reflected_layout(p, rs, locs, nl, "VS");
+            vertex = mad_convert_stage_opts(d, rs, desc->VS.pShaderBytecode, desc->VS.BytecodeLength, NULL, &p->vs_lib, "VS(gs)",
+                                            vsin, 32, &nvsin, NULL, locs, &nl, &ov);
+            if (!gs_object_library) p->vs_fn = vertex;
+            if (vertex) mad_apply_reflected_layout(p, rs, locs, nl, "VS");
             memset(&og, 0, sizeof og); og.gs_emulation = 1; og.topology = (UINT)desc->PrimitiveTopologyType; og.gs_max_prims = &p->gs_max_prims;
             og.name_out = gsname; og.name_cap = sizeof gsname; gsname[0] = 0;
             nl = 0;
@@ -24754,16 +24805,18 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
                 else gsname[0] = 0;
             }
             { UINT ln = L->n; mad_scratch_free(L); L = NULL;
-            if (p->vs_fn && gsname[0] && (!ln || p->si_lib) && p->gs_max_prims) {
+            if (vertex && gsname[0] && p->gs_max_prims &&
+                (gs_object_library ? p->si_lib && p->gs_vertex_size : !ln || p->si_lib)) {
                 p->gs_emu = 1;
                 snprintf(p->gs_name, sizeof p->gs_name, "%s", gsname);
             } else {
                 d3d12_log("[madeira-d3d12] geometry pipeline: conversion incomplete (vs %d, gs '%s', stage-in %d, max prims %u); the geometry shader is DROPPED for this pipeline\n",
-                          !!p->vs_fn, gsname, !!p->si_lib, p->gs_max_prims);
+                          !!vertex, gsname, !!p->si_lib, p->gs_max_prims);
                 if (p->si_lib) { NSObject_release(p->si_lib); p->si_lib = 0; }
                 if (p->gs_lib) { NSObject_release(p->gs_lib); p->gs_lib = 0; }
                 if (p->vs_fn) { NSObject_release(p->vs_fn); p->vs_fn = 0; }
                 if (p->vs_lib) { NSObject_release(p->vs_lib); p->vs_lib = 0; }
+                gs_object_library = 0;
                 nvsin = 0; nl = 0;
             } }
         }
@@ -24828,6 +24881,12 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
                     if (f[k] == D3D12_BLEND_SRC1_COLOR || f[k] == D3D12_BLEND_INV_SRC1_COLOR ||
                         f[k] == D3D12_BLEND_SRC1_ALPHA || f[k] == D3D12_BLEND_INV_SRC1_ALPHA)
                         flags |= MADEIRA_IR_PS_DUAL_SOURCE_BLEND;
+                {   /* round 714 (M1 S1): SRC1 beside a second valid target aborts Metal today and is neutralised below (mad_rp_neutralise_src1):
+                     * the pixel stage is not compiled for a second output either */
+                    UINT valid = 0;
+                    for (k = 0; k < desc->NumRenderTargets && k < 8; k++) if (desc->RTVFormats[k] != DXGI_FORMAT_UNKNOWN) valid++;
+                    if (valid > 1) flags &= ~MADEIRA_IR_PS_DUAL_SOURCE_BLEND;
+                }
                 if (desc->DSVFormat == DXGI_FORMAT_UNKNOWN) flags |= MADEIRA_IR_PS_DISABLE_DEPTH;
                 for (k = 0; k < desc->NumRenderTargets && k < 8; k++)
                     if (mad_format_is_unorm(desc->RTVFormats[k])) unorm |= 1u << k;
@@ -24907,7 +24966,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
         mad_dxil_dump_one("gs", en, desc->GS.pShaderBytecode, desc->GS.BytecodeLength);
         mad_dxil_dump_one("ps", en, desc->PS.pShaderBytecode, desc->PS.BytecodeLength);
     }
-    if (!p->vs_fn || (desc->PS.pShaderBytecode && !p->ps_fn)) {
+    if ((!p->vs_fn && !gs_object_library) || (desc->PS.pShaderBytecode && !p->ps_fn)) {
         /* madeira-bcd pso-placeholder (bcd.cfg or the game's own file, off by
          * default): the ml1138 placeholder rule for a vertex or pixel stage the
          * converter refused -- the pipeline exists, has no Metal pipeline, and its
@@ -24918,7 +24977,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
             LONG n = InterlockedIncrement(&g_pso_placeholders);
             if (n <= 16 || !(n % 500))
                 d3d12_log("[madeira-d3d12] pso-placeholder: the %s stage did not convert; returning a placeholder "
-                          "pipeline whose draws are skipped (%ld so far)\n", !p->vs_fn ? "vertex" : "pixel", (long)n);
+                          "pipeline whose draws are skipped (%ld so far)\n", !p->vs_fn && !gs_object_library ? "vertex" : "pixel", (long)n);
             *placeholder = 1;   /* madeira-m5 0.1.748: returned by the caller */
             return S_OK;
         }
@@ -25036,6 +25095,15 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
                          (unsigned)b->BlendOp, (unsigned)b->BlendOpAlpha, (unsigned)b->RenderTargetWriteMask);
         }
     }
+    {   /* round 714 (M1 S1): SRC1 factors where Metal cannot honour them end the process; see mad_rp_neutralise_src1 */
+        unsigned first = 0, n = mad_rp_neutralise_src1(&rp, &first);
+        if (n) {
+            static LONG said;
+            if (InterlockedIncrement(&said) <= 8)
+                d3d12_log("[madeira-d3d12] ml-r714 SRC1 blend factors on %u target(s), first target %u, are not valid there (Metal ends the "
+                          "process for them): built without them (vs '%s')\n", n, first, p->vs_name[0] ? p->vs_name : "?");
+        }
+    }
     rp.depth_pixel_format = WMTPixelFormatInvalid;
     rp.stencil_pixel_format = WMTPixelFormatInvalid;
     if (desc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
@@ -25073,12 +25141,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
             ge.max_tessellation_factor = p->dt.max_factor; ge.tessellation = 1;
             ge.gs_max_input_primitives = p->dt.mesh_prims;
         }
-        /* madeira-m5 0.1.746: geometry-emulation and DXIL tessellation pipelines were built HERE, at creation (17 of 0.1.747's 32
-         * slow creations, up to 267 ms on the main thread). madeira-m5 0.1.748 pso-async-tess: with pso-async they keep these
-         * descriptors (mad_geo_job; the libraries stay the pipeline's own) and are built by D3D12PsoAsync (mad_pso_realize), queued
-         * once the pipeline is complete (device_CreateGraphicsPipelineState_impl); one Metal refuses is a placeholder there. With
-         * pso-async-tess = 0, a frame capture or sync diagnostics they are built here, and whether Metal takes one decides at once
-         * whether it gets a plain vertex pipeline below (gs_emu = 0) or a placeholder. */
+        /* madeira-m5 0.1.746/0.1.748 pso-async-tess: queue geometry-emulation and DXIL tessellation builds to D3D12PsoAsync */
         if (mad_pso_async_tess_on() && mad_pso_defer_ok() && (p->geo = malloc(sizeof *p->geo)) != NULL) {
             p->geo->mp = mp; p->geo->ge = ge;
             p->lazy = 1; p->device_handle = d->mtl_device;   /* draws promote it and are skipped until rps is published */
@@ -25096,7 +25159,11 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
             if (!p->rps && p->gs_emu == 2) {   /* the placeholder below takes it */
                 static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] DXIL tessellation pipeline: Metal refused it (vs '%s' ps '%s')\n", p->vs_name, p->ps_name);
                 p->gs_emu = 0;
-            } else if (!p->rps) { p->gs_emu = 0; d3d12_log("[madeira-d3d12] geometry pipeline: falling back to a plain vertex pipeline (geometry shader DROPPED)\n"); }
+            } else if (!p->rps) {
+                p->gs_emu = 0;
+                if (!gs_object_library)
+                    d3d12_log("[madeira-d3d12] geometry pipeline: falling back to a plain vertex pipeline (geometry shader DROPPED)\n");
+            }
         }
     }
     /* ml1086: a hull+domain pipeline gets NO plain vertex pipeline. Its pixel
@@ -25106,7 +25173,7 @@ static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12
      * pipeline the game cannot create is a material it never draws. Only a
      * patch-list draw can use such a pipeline, and those go through the mesh
      * pipelines below. */
-    if (!p->gs_emu && !p->has_tess) {
+    if (!p->gs_emu && !p->has_tess && !gs_object_library) {
         if (mad_pso_lazy_on() && !(desc->GS.pShaderBytecode && desc->GS.BytecodeLength)) {
             /* madeira-bcd: descriptors kept, built by mad_pso_realize */
             p->lazy = 1; p->rp = rp; p->has_vd = has_vd; if (has_vd) p->vd = vd;
@@ -27025,6 +27092,47 @@ static HRESULT STDMETHODCALLTYPE device_EnqueueMakeResident(ID3D12Device10 *This
     if (!fence) return E_INVALIDARG;
     return fence_Signal(fence, value);   /* resident already; complete the request at once */
 }
+/* madeira-bcd: the Metal backing of these objects already exists. Like
+ * EnqueueMakeResident above, the opt-in can complete without moving memory.
+ * The D3D12 API accepts the owning heap for placed and reserved resources. */
+/* make-resident-test:begin */
+static int mad_make_resident_on(void) {
+    static volatile LONG on = -1;
+    if (on < 0) {
+        LONG enabled = mad_cfg_int_pe("d3d12-make-resident", 0) ? 1 : 0;   /* opt-in: acknowledge already-backed objects in MakeResident */
+        if (InterlockedCompareExchange(&on, enabled, -1) == -1 && enabled)
+            d3d12_log("[madeira-d3d12] d3d12-make-resident = 1 (opt-in)\n");
+    }
+    return on > 0;
+}
+static HRESULT STDMETHODCALLTYPE device_MakeResident(ID3D12Device10 *This, UINT count, ID3D12Pageable *const *objects) {
+    struct mad_device *device = (struct mad_device *)This;
+
+    if (!mad_make_resident_on()) return stub_ID3D12Device10_MakeResident(This, count, objects);
+    if (device->device_lost) return DXGI_ERROR_DEVICE_REMOVED;
+    if (count && !objects) return E_INVALIDARG;
+    for (UINT i = 0; i < count; ++i) {
+        ID3D12Pageable *obj = objects[i];
+        const void *vtbl;
+        if (!obj) return E_INVALIDARG;
+        vtbl = obj->lpVtbl;
+        if (vtbl == &g_res_vtbl) {
+            struct mad_resource *resource = (struct mad_resource *)obj;
+            if (resource->owner != device || resource->placed_heap || resource->reserved_bytes || resource->borrowed)
+                return E_INVALIDARG;
+        } else if (vtbl == &g_memheap_vtbl) {
+            if (((struct mad_memheap *)obj)->device != device) return E_INVALIDARG;
+        } else if (vtbl == &g_heap_vtbl) {
+            if (((struct mad_heap *)obj)->owner != device) return E_INVALIDARG;
+        } else if (vtbl == &g_qheap_vtbl) {
+            if (((struct mad_queryheap *)obj)->device != device) return E_INVALIDARG;
+        } else {
+            return E_INVALIDARG;
+        }
+    }
+    return S_OK;
+}
+/* make-resident-test:end */
 static void STDMETHODCALLTYPE device_RemoveDevice(ID3D12Device10 *This) {
     struct mad_device *d = (struct mad_device *)This;
     d3d12_log("[madeira-d3d12] RemoveDevice requested by the application\n");
@@ -27639,6 +27747,7 @@ static void build_vtables(void) {
     g_device_vtbl.GetCopyableFootprints1             = device_GetCopyableFootprints1;
     g_device_vtbl.CreateCommandQueue1                = device_CreateCommandQueue1;
     g_device_vtbl.SetResidencyPriority               = device_SetResidencyPriority;
+    g_device_vtbl.MakeResident                       = device_MakeResident;
     g_device_vtbl.EnqueueMakeResident                = device_EnqueueMakeResident;
     g_device_vtbl.RemoveDevice                       = device_RemoveDevice;
     g_device_vtbl.SetBackgroundProcessingMode        = device_SetBackgroundProcessingMode;

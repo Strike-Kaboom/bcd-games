@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright 2026 thebcd69 (BCD)
 // BCD Material: additional terms under GPL-3.0 section 7 apply; see LICENSE-BCD.md.
+// Portions copyright 2026 sky9662: touch acceleration from bcd-games #72, GPL-3.0-only, adapted by BCD on 2026-12-02.
 // Portions copyright 2026 Russell Barton: code taken from https://github.com/thebcd69/bcd-games (pull request #46 by rbarton124)
 // under GPL-3.0-or-later with the Madeira Converter Exception and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
 // Portions copyright 2026 Paulo Eduardo Correa (pauloec): the native iPhone Duo interface (Liquid Glass, system tabs, controller navigation, Windows desktop on Home), from thebcd69/bcd-games pull request #43; GPL-3.0-only, modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
@@ -484,6 +485,10 @@ struct BCDSettingsBinding: Hashable {
     func setTouchSpeed(_ value: Double)
     var lookSpeed: Double { get }
     func setLookSpeed(_ value: Double)
+    var trackpadAcceleration: Bool { get }
+    func setTrackpadAcceleration(_ on: Bool)
+    var lookAcceleration: Bool { get }
+    func setLookAcceleration(_ on: Bool)
     var mouseSpeed: Double { get }
     func setMouseSpeed(_ value: Double)
     var rightStickMouse: Bool { get }
@@ -572,7 +577,13 @@ struct BCDControlsSettings<Backend: BCDControlsBackend>: View {
                                     choices: BCDPointerMode.allCases.map { BCDSettingsChoice(value: $0.rawValue, label: $0.title) },
                                     value: backend.pointer.rawValue) { backend.setPointer(BCDPointerMode(rawValue: $0) ?? .absolute) }
                 speedRow("touch-speed", "Touch speed", backend.touchSpeed) { backend.setTouchSpeed($0) }
+                BCDSettingsToggleRow(id: id("trackpad-accel"), title: "Trackpad acceleration",
+                                     note: "Faster finger swipes move farther, including on the Duo lower touchpad.",
+                                     isOn: backend.trackpadAcceleration) { backend.setTrackpadAcceleration($0) }
                 speedRow("look-speed", "Mouse-look speed", backend.lookSpeed) { backend.setLookSpeed($0) }
+                BCDSettingsToggleRow(id: id("look-accel"), title: "Mouse-look acceleration",
+                                     note: "Faster finger swipes turn the camera farther.",
+                                     isOn: backend.lookAcceleration) { backend.setLookAcceleration($0) }
                 speedRow("mouse-speed", "Mouse speed", backend.mouseSpeed, note: "A mouse or trackpad connected to this device.") {
                     backend.setMouseSpeed($0)
                 }
@@ -838,7 +849,7 @@ extension BCDStorageBackend {
     }
 
     private static func keyRoot() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scenes = UIApplication.shared.bcdAppScenes
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
         return scene?.keyWindow?.rootViewController
     }
@@ -1344,6 +1355,25 @@ enum BCDDiagnostic: String, CaseIterable, Identifiable {
     }
 }
 
+struct BCDLiveLogPreferences {
+    static let defaultPort: UInt16 = 8766
+    static let historyRange = 1...5
+    var port = defaultPort
+    var historyMB = historyRange.lowerBound
+    var historyBytes: UInt64 { UInt64(historyMB) * 1_000_000 }
+}
+
+enum BCDLiveLogState {
+    case off, starting, waitingForWiFi, sharing(URL), failed(String)
+
+    var isOn: Bool {
+        switch self {
+        case .starting, .waitingForWiFi, .sharing, .failed: return true
+        case .off: return false
+        }
+    }
+}
+
 @MainActor protocol BCDLogsBackend: ObservableObject {
     /// Said before a log is sent (an install without the increased memory limit); nil: nothing.
     var sendLogAdvice: String? { get }
@@ -1357,6 +1387,11 @@ enum BCDDiagnostic: String, CaseIterable, Identifiable {
     func copy(_ code: String)
     /// BCD's own logs, ready for the share sheet.
     func exportable() -> [URL]
+    var liveLogState: BCDLiveLogState { get }
+    var liveLogPreferences: BCDLiveLogPreferences { get }
+    func setLiveLogAccess(_ on: Bool)
+    func setLiveLogPort(_ port: UInt16)
+    func setLiveLogHistoryMB(_ count: Int)
     var extendedLogging: Bool { get }
     func setExtendedLogging(_ on: Bool)
     func diagnostic(_ item: BCDDiagnostic) -> Bool
@@ -1403,9 +1438,45 @@ struct BCDLogsSettings<Backend: BCDLogsBackend>: View {
     @EnvironmentObject private var model: BCDSettingsModel
     @State private var sharing: BCDShareItems?
     @State private var copied: String?
+    @State private var portText = ""
+    @State private var invalidPort = false
+    @FocusState private var editingPort: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            BCDSettingsGroup(title: "Live logs",
+                             footer: "The log is sent over unencrypted HTTP to devices on this Wi-Fi. Only the copied URL reads it: it carries a key that changes each time access turns on or BCD starts. Share it only with your own devices. BCD shows the .local hostname when Bonjour finds it.") {
+                BCDSettingsToggleRow(id: BCDSettingsID.control(.logs, "live"), title: "Allow live log access",
+                                     note: "Stream this run's log while BCD is running. This setting stays on after a restart.",
+                                     isOn: backend.liveLogState.isOn) { backend.setLiveLogAccess($0) }
+                preferredPortRow
+                BCDSettingsValueRow(id: BCDSettingsID.control(.logs, "live-history"), title: "Endpoint history size",
+                                    note: "Amount sent when a reader connects.",
+                                    choices: BCDLiveLogPreferences.historyRange.map { BCDSettingsChoice(value: String($0), label: "\($0) MB") },
+                                    value: String(backend.liveLogPreferences.historyMB), showsMenuButton: true) { value in
+                    if let count = Int(value) { backend.setLiveLogHistoryMB(count) }
+                }
+                switch backend.liveLogState {
+                case .off:
+                    EmptyView()
+                case .starting:
+                    BCDSettingsInfoRow(title: "Starting live log access…", value: "")
+                case .waitingForWiFi:
+                    BCDSettingsInfoRow(title: "Waiting for Wi-Fi", note: "Live logs need a Wi-Fi connection with an IPv4 address.", value: "")
+                case .sharing(let url):
+                    if let port = url.port, port != Int(backend.liveLogPreferences.port) {
+                        BCDSettingsInfoRow(title: "Preferred port was in use", value: "Using \(port)")
+                    }
+                    BCDSettingsActionRow(id: BCDSettingsID.control(.logs, "copy-live-url"), title: "Copy live log URL",
+                                         note: url.absoluteString, detail: copied == url.absoluteString ? "Copied" : nil,
+                                         symbol: "doc.on.doc") {
+                        backend.copy(url.absoluteString)
+                        copied = url.absoluteString
+                    }
+                case .failed(let message):
+                    BCDSettingsInfoRow(title: "Live logs unavailable", note: message + " Turn access off and on to retry.", value: "")
+                }
+            }
             BCDSettingsGroup(title: "Send a log",
                              footer: "Choose a log to send it. On this device BCD first takes out folder paths, user names, e-mail and IP addresses, then compresses it and sends it; the compressed copy is deleted right after. You get a code: quote it when you report a problem.") {
                 if backend.recent.isEmpty {
@@ -1487,6 +1558,35 @@ struct BCDLogsSettings<Backend: BCDLogsBackend>: View {
         }
         .sheet(item: $sharing) { BCDShareSheet(items: $0.urls) }
         .onAppear { backend.refresh() }
+    }
+
+    private var preferredPortRow: some View {
+        BCDSettingsRowLabel(title: "Preferred port", note: invalidPort ? "Enter a number from 1 to 65535." : nil) {
+            TextField("Port", text: $portText)
+                .font(.system(size: 14, design: .monospaced)).foregroundStyle(BCDStyle.lavender)
+                .multilineTextAlignment(.trailing).frame(maxWidth: 100)
+                .keyboardType(.numbersAndPunctuation).submitLabel(.done)
+                .focused($editingPort)
+                .onSubmit { editingPort = false }
+        }
+        .onAppear { portText = String(backend.liveLogPreferences.port) }
+        .onChange(of: backend.liveLogPreferences.port) { _, port in
+            if !editingPort { portText = String(port) }
+        }
+        .onChange(of: editingPort) { _, focused in
+            if focused { invalidPort = false } else { savePort() }
+        }
+        .bcdSettingsControl(BCDSettingsID.control(.logs, "live-port"), token: portText) { editingPort = true }
+    }
+
+    private func savePort() {
+        guard let port = UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines)), port != 0 else {
+            invalidPort = true
+            portText = String(backend.liveLogPreferences.port)
+            return
+        }
+        portText = String(port)
+        backend.setLiveLogPort(port)
     }
 
     private func confirmSend(_ log: BCDLogFile) {

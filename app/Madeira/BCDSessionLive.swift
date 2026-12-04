@@ -410,11 +410,16 @@ struct BCDSessionLiveLayer: View {
 
     init() {
         padMode = BCDLivePadMode.mode(of: LibraryModel.shared.activeEntry)
+        // Refresh this menu if an opted-in sample completes while the menu is open.
+        if BCDPerfTraceLive.shared.activePerformanceGameID != nil {
+            BCDPerfTraceLive.shared.performanceStatusChanged = { [weak self] in self?.menu?.changed() }
+        }
         // An upload's progress shows while the menu is open.
         steam.$cloudQuit.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.menu?.changed() }.store(in: &watchers)
     }
 
     func dispose() {
+        BCDPerfTraceLive.shared.performanceStatusChanged = nil
         BCDMenuMore.menuClosed()   // madeira-bcd (round 604): the Windows and Task Manager pages stop their timers
         DockFriendsMenu.menuClosed()   // madeira-bcd (Steam Friends): the Friends page's timer stops
         pageShown(nil)
@@ -1478,7 +1483,7 @@ struct BCDDeskSessionMenu: View {
 
     static func show(title: String) {
         guard window == nil else { return }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scenes = UIApplication.shared.bcdAppScenes
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else { return }
         let w = UIWindow(windowScene: scene)
         // Above the touch-controls window (+101) and the joystick pad (+100).
