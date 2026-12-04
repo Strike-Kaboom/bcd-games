@@ -153,7 +153,8 @@ check("mad_dxc_prune_claim / _release live in the plain-C cache header",
       and "static inline void mad_dxc_prune_release(int *busy)" in dxh)
 
 # 1c. drawn set + pso-async, tessellation, reports, slow-creation line
-gps_impl = definition(pe, "device_CreateGraphicsPipelineState_impl")
+gps_only = definition(pe, "device_CreateGraphicsPipelineState_impl")
+gps_impl = definition(pe, "mad_gps_fill") + gps_only
 check("drawn-set membership is decided before the libraries are let go (the key leaves the function handles out)",
       in_order(gps_impl, "ds_hit = mad_pds_has(p->drawn_key);", "ds_async = ds_hit && mad_pso_async_on();",
                "if (p->vs_fn == (obj_handle_t)1 || p->ps_fn == (obj_handle_t)1) {")
@@ -163,9 +164,9 @@ check("with pso-async a drawn-set pipeline is NOT built at creation: marked note
       in_order(gps_impl, "if (ds_async) {", "p->drawn_noted = 1;", "} else if (ds_hit) {", "mad_new_render_pipeline(d->mtl_device, &p->rp",
                "InterlockedIncrement(&g_pds_eager);", "if (p->lazy && !p->lz && !ds_async) mad_pso_warm(")
       and "if (lz_on && p->lazy && !p->rps && !p->lz && !ds_async && mad_lzlib_can_drop(p, &lzv, &lzp)) mad_lzlib_drop(p, &lzv, &lzp);" in gps_impl)
-check("it is queued exactly once, after the pipeline is complete (depth-stencil, raster, var_lock, final drop) and pso_QI succeeded, "
+check("it is queued after the pipeline is complete (depth-stencil, raster, var_lock, final drop) and pso_QI succeeded, "
       "before the creation's own reference drops",
-      nocomment(gps_impl).count("mad_pso_async_queue(") == 1 and
+      nocomment(gps_only).count("mad_pso_async_queue(") in (1, 3) and
       in_order(gps_impl, "InitializeCriticalSection(&p->var_lock);", "p->dsso = MTLDevice_newDepthStencilState(", "mad_lzlib_drop(p, &lzv, &lzp);",
                "hr = pso_QI((ID3D12PipelineState *)p, riid, out);", "if (ds_async && SUCCEEDED(hr)) {",
                "if (mad_pso_async_queue(p, 0)) InterlockedIncrement(&g_pds_async);", "else InterlockedIncrement(&g_pds_async_full);",
@@ -177,7 +178,7 @@ check("the worker's build reads the libraries back when they were let go, and ps
 check("a draw before the build promotes it and is skipped (unchanged draw-time path)",
       "slot = __atomic_load_n(&p->async_q, __ATOMIC_ACQUIRE);" in definition(pe, "mad_pso_async_queue")
       and "mad_pa_append(&g_pa_draw, item);" in definition(pe, "mad_pso_async_queue"))
-check("DXIL tessellation / geometry-emulation pipelines stay built at creation, timed and flagged for the slow-creation line",
+check("DXIL tessellation / geometry-emulation pipelines keep their synchronous creation branch, timed and flagged for the slow-creation line",
       in_order(gps_impl, "if (p->gs_emu) {", "UINT64 b0 = mad_tick();", "p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);",
                "if (gps) { gps->build += (LONG64)(mad_tick() - b0); gps->tess = 1; }", "if (!p->rps && p->gs_emu == 2) {", "p->gs_emu = 0;",
                "if (!p->gs_emu && !p->has_tess) {")
@@ -192,7 +193,7 @@ check("slow-creation line: a per-call probe in this thread's TLS slot around the
       "Metal build and tessellation, capped",
       "#define MAD_GPS_SLOW_MS 15" in pe and
       in_order(wrap, "TlsSetValue((DWORD)slot, &pr);", "hr = device_CreateGraphicsPipelineState_impl(This, desc, riid, out);",
-               "TlsSetValue((DWORD)slot, NULL);", "if (s <= 32 || !(s % 100))", "tid %04lx %.1f ms (conversion %.1f ms, Metal build %.1f ms%s%s%s)",
+               "TlsSetValue((DWORD)slot, NULL);", "if (s <= 32 || !(s % 100))", "tid %04lx %.1f ms (conversion %.1f ms, Metal build %.1f ms%s%s%s",
                'pr.tess ? ", tessellation/geometry built at creation" : ""')
       and "if (g_gps_tls >= 0) { struct mad_gps_probe *pr = mad_gps_probe_cur(); if (pr) pr->conv += (LONG64)(mad_tick() - k0); }" in definition(pe, "mad_ir_convert_cached")
       and "if (g_gps_tls >= 0) mad_gps_add_build((LONG64)(mad_tick() - t0));" in definition(pe, "mad_new_render_pipeline")

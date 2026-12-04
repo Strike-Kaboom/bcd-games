@@ -73,7 +73,7 @@ def in_order(text, *parts):
 
 
 # ---- 1. source pins ------------------------------------------------------------------------------------------------------------
-check("build number is 747", build_number == "747", build_number)
+check("build number is 747 or later (0.1.748 builds on this)", build_number.isdigit() and int(build_number) >= 747, build_number)
 check("the workflow runs this check", "python3 tests/host/check-list-handoff-01747.py" in workflow)
 
 m = re.search(r"^struct mad_list \{.*?^\};\n", pe, re.M | re.S)

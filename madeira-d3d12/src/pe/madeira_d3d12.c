@@ -1277,7 +1277,8 @@ static volatile LONG g_pn_gfx, g_pn_cs, g_pn_lib, g_pn_rs, g_pn_realize;
  * mad_tick units spent converting and building Metal pipelines on the creating thread, and what it built there. The wrapper points
  * this thread's slot at its own probe for the call; anything that runs elsewhere (D3D12PsoAsync, a draw) finds no probe. */
 #define MAD_GPS_SLOW_MS 15
-struct mad_gps_probe { LONG64 conv, build; int tess, drawn; };   /* drawn: 1 built inline for pso-drawn-set, 2 queued to D3D12PsoAsync */
+struct mad_gps_probe { LONG64 conv, build; int tess, drawn, defer; };   /* drawn: 1 built inline for pso-drawn-set, 2 queued to D3D12PsoAsync;
+                                                                         * defer (0.1.748): 1 tessellation/geometry build queued, 2 conversion queued */
 static LONG g_gps_tls = -1;   /* a TLS index; -1 until allocated */
 static volatile LONG g_gps_slow; static volatile LONG64 g_gps_worst;
 static struct mad_gps_probe *mad_gps_probe_cur(void) {
@@ -1665,6 +1666,11 @@ struct mad_pso {
     struct mad_tess *tess_strip;                    /* ml1147b: a DXBC geometry pipeline's STRIP-topology variant */
     struct mad_device *owner;                       /* madeira-m5 0.1.730: for GPU-lifetime deferral under cb-unretained */
     UINT8 uav_free;                                 /* madeira-m5 0.1.737: 1 only when all active DXIL stages are proven UAV-free via PSV0 */
+    /* madeira-m5 0.1.748 (after every member the x64 leaves mirror): what D3D12PsoAsync still has to do for this pipeline, under
+     * rlock; NULL once done (mad_pso_realize, mad_pso_async_build) or freed by pso_Release when it never ran */
+    struct mad_geo_job *geo;                        /* pso-async-tess: the geometry-emulation descriptors to build from */
+    struct mad_conv_job *conv;                      /* pso-async-convert: the description to convert, a private copy */
+    volatile LONG conv_wait;                        /* a draw waited for it: built right after its conversion */
 };
 
 /* ml1083: TESSELLATION.
@@ -7928,10 +7934,39 @@ static volatile LONG g_pds_async, g_pds_async_full;   /* madeira-m5 0.1.746: in 
 static void mad_pds_note(struct mad_pso *p);
 static void mad_pds_save(void);
 static void mad_scmeta_save(void);
+/* madeira-m5 0.1.748 PSO-ASYNC-TESS and PSO-ASYNC-CONVERT. The 0.1.747 Elden Ring log (2026-12-04 18:39) left 32 creations over
+ * 15 ms, 4.7 s in all, all of them work CreateGraphicsPipelineState still did on the game's thread with pso-async on:
+ *   pso-async-tess (bcd.cfg, default 1 with pso-async; 0 = built at creation, as before): 17 DXIL geometry-emulation pipelines
+ *     (gs_emu 2: hull + domain through the converter's tessellation emulation; gs_emu 1: a geometry shader), 20-267 ms each, five
+ *     of them on the main thread. Such a pipeline keeps its descriptors (struct mad_geo_job) and is built like any lazy pipeline
+ *     (mad_pso_realize): queued once it is complete, a draw promotes it and is skipped until rps is published. Its CONVERSION
+ *     stays at creation, so everything the draw path reads besides rps (gs_emu, dt, the libraries, the names) is set before the
+ *     game holds the pipeline. One Metal refuses is the placeholder the creating thread made of it before (draws skipped); a
+ *     geometry-shader pipeline no longer falls back to a plain vertex pipeline (its vertex stage was converted for the
+ *     emulation, and that fallback would publish two fields, gs_emu then rps, to draws that read them unordered). DXBC
+ *     tessellation and geometry (ml1083 / ml1147, object/mesh variants per index format) stay built at creation.
+ *   pso-async-convert (bcd.cfg, default 1 with pso-async; 0 = converted at creation, as before): 14 plain pipelines converting a
+ *     shader the cache did not hold, 15-25 ms each, and one cold converter start of 1.29 s. A plain DXIL VS(+PS) pipeline keeps
+ *     a private copy of its description (struct mad_conv_job: the bytecode, the input layout with its semantic names, a
+ *     reference on the root signature) and D3D12PsoAsync runs the creating thread's own code on it (mad_gps_fill), then builds it
+ *     when a draw waits for it or the drawn set holds it, else leaves it lazy and queueable again. Render-target and depth
+ *     formats are checked at creation, so E_NOTIMPL stays synchronous; a stage the converter refuses makes a placeholder (draws
+ *     skipped) instead of E_FAIL, whatever pso-placeholder says. DXBC stages, geometry / tessellation, stream output, dxil-dump,
+ *     frame captures, sync diagnostics and a full queue keep the conversion at creation.
+ * Everything the draw path reads past its pipeline check is written before rps is published (release) and read after it
+ * (acquire, exec_draw); the queue's reference keeps the pipeline (and the job) alive until the worker is done with it. */
+struct mad_geo_job { struct WMTMeshRenderPipelineInfo mp; struct WMTGeometryEmulationInfo ge; };
+struct mad_conv_job { D3D12_GRAPHICS_PIPELINE_STATE_DESC desc; };   /* one block: the input layout, the bytecode and the names follow */
+static volatile LONG g_pa_tess_q, g_pa_tess_full, g_pa_tess_built, g_pa_tess_failed;   /* 0.1.748 pso-async-tess */
+static volatile LONG g_pa_conv_q, g_pa_conv_full, g_pa_conv_done, g_pa_conv_failed, g_pa_conv_only;   /* 0.1.748 pso-async-convert */
+static void mad_pso_geo_build_locked(struct mad_pso *p);
+static int mad_pso_convert_locked(struct mad_pso *p);
 static obj_handle_t mad_pso_realize(struct mad_pso *p) {
     if (p->rps || !p->lazy) return p->rps;
     AcquireSRWLockExclusive(&p->rlock);   /* per pipeline: builds of different pipelines run in parallel */
-    if (!p->rps && p->lazy) {
+    if (!p->rps && p->lazy && p->conv) mad_pso_convert_locked(p);   /* madeira-m5 0.1.748 pso-async-convert: converted first (a draw with the queue full) */
+    if (!p->rps && p->lazy && p->geo) mad_pso_geo_build_locked(p);   /* madeira-m5 0.1.748 pso-async-tess */
+    else if (!p->rps && p->lazy) {
         obj_handle_t err = 0, built = 0;
         LONG64 t0 = mad_qpc();   /* madeira-bcd */
         if (!p->lz || mad_lzlib_restore(p))   /* madeira-bcd pso-lazy-libs: the libraries come back first */
@@ -8002,6 +8037,7 @@ static HANDLE g_pa_sem;
 static volatile LONG g_pa_queued, g_pa_built, g_pa_failed, g_pa_inline, g_pa_skips;
 static ULONG STDMETHODCALLTYPE pso_Release(ID3D12PipelineState *T);
 static obj_handle_t mad_pso_var_build(struct mad_pso *p, const UINT strides[16], int *uncached);
+static int mad_pso_async_build(struct mad_pso *p, int draw);
 static int mad_pso_async_on(void) {
     if (g_pso_async < 0) {
         int on = mad_pso_lazy_on() && mad_cfg_int_pe("pso-async", 0) > 0;   /* bcd.cfg pso-async: 1 = a new render pipeline is built on a background thread and its draws are skipped until it is ready (no frame waits for the compiler); 0 = built at its first draw */
@@ -8039,7 +8075,7 @@ static DWORD WINAPI mad_pa_worker(void *arg) {
     (void)arg;
     mad_name_thread(L"D3D12PsoAsync");   /* madeira-m5 0.1.728 */
     for (;;) {
-        struct mad_pa_item it; obj_handle_t pool; LONG n = 0;
+        struct mad_pa_item it; obj_handle_t pool; LONG n = 0; int draw = 0, r;
         memset(&it, 0, sizeof it);
         WaitForSingleObject(g_pa_sem, INFINITE);
         AcquireSRWLockExclusive(&g_pa_lock);
@@ -8048,6 +8084,7 @@ static DWORD WINAPI mad_pa_worker(void *arg) {
             struct mad_pa_item *item = head->next;
             mad_pa_unlink(item);
             it = *item;
+            draw = head == &g_pa_draw;   /* madeira-m5 0.1.748: a draw waits for it (mad_pso_async_build) */
             if (!it.is_var) __atomic_store_n(&it.p->async_q, -1, __ATOMIC_RELEASE);
             item->next = g_pa_free;
             g_pa_free = item;
@@ -8062,13 +8099,15 @@ static DWORD WINAPI mad_pa_worker(void *arg) {
             if (vrps) n = InterlockedIncrement(&g_pa_built);
             else InterlockedIncrement(&g_pa_failed);
         } else {
-            if (mad_pso_realize(it.p)) n = InterlockedIncrement(&g_pa_built);
+            r = mad_pso_async_build(it.p, draw);   /* madeira-m5 0.1.748: converts first when pso-async-convert deferred it */
+            if (r == 1) n = InterlockedIncrement(&g_pa_built);
+            else if (r == 2) InterlockedIncrement(&g_pa_conv_only);   /* converted, left lazy: a later draw queues its build */
             else InterlockedIncrement(&g_pa_failed);
         }
         if (n == 1 || (n && !(n % 250)))
             d3d12_log("[madeira-d3d12] pso-async: %ld pipelines built off the render thread (%ld failed, %ld waiting, %ld built at the draw with the queue full); "
                       "%ld draws skipped while their pipeline was being built\n", (long)g_pa_built, (long)g_pa_failed,
-                      (long)(g_pa_queued - g_pa_built - g_pa_failed), (long)g_pa_inline, (long)g_pa_skips);
+                      (long)(g_pa_queued - g_pa_built - g_pa_failed - g_pa_conv_only), (long)g_pa_inline, (long)g_pa_skips);
         if (pool) NSObject_release(pool);
         pso_Release((ID3D12PipelineState *)it.p);   /* the queue's reference */
     }
@@ -8117,6 +8156,150 @@ static int mad_pso_async_queue(struct mad_pso *p, int draw) {
     ReleaseSRWLockExclusive(&g_pa_lock);
     if (queued) ReleaseSemaphore(g_pa_sem, 1, NULL);
     return queued;
+}
+/* madeira-m5 0.1.748 pso-async-tess / pso-async-convert (see mad_pso_realize). Read once, with pso-async; a creation during a frame
+ * capture or with sync diagnostics on keeps everything on the creating thread (mad_pso_defer_ok). */
+static int g_pso_async_tess = -1, g_pso_async_convert = -1;
+static int mad_pso_async_tess_on(void) {
+    if (g_pso_async_tess < 0)
+        g_pso_async_tess = mad_pso_async_on() && mad_cfg_int_pe("pso-async-tess", 1) > 0;   /* bcd.cfg pso-async-tess (0.1.748): 1 (default, with pso-async) = a DXIL geometry or tessellation pipeline is built by D3D12PsoAsync and its draws are skipped until it is ready; 0 = built inside CreateGraphicsPipelineState, as before */
+    return g_pso_async_tess;
+}
+static int mad_pso_async_convert_on(void) {
+    if (g_pso_async_convert < 0)
+        g_pso_async_convert = mad_pso_async_on() && mad_cfg_int_pe("pso-async-convert", 1) > 0;   /* bcd.cfg pso-async-convert (0.1.748): 1 (default, with pso-async) = a plain DXIL pipeline's shaders are converted by D3D12PsoAsync and its draws are skipped until it is built; 0 = converted inside CreateGraphicsPipelineState, as before */
+    return g_pso_async_convert;
+}
+static int mad_pso_defer_ok(void) {
+    if (g_sd_state < 0) mad_sync_diag_load();
+    return !g_capture_on && !g_capture_left && g_sd_state <= 0;
+}
+static void mad_pso_async_748_log(void) {   /* device creation */
+    static volatile LONG said;
+    if (InterlockedExchange(&said, 1)) return;
+    if (g_sd_state < 0) mad_sync_diag_load();   /* read here, before any pipeline: mad_pso_defer_ok then only reads it */
+    d3d12_log("[madeira-d3d12] 0.1.748 pso-async-tess = %d pso-async-convert = %d (with pso-async: DXIL geometry/tessellation pipelines "
+              "built, and plain DXIL pipelines converted, by D3D12PsoAsync instead of inside CreateGraphicsPipelineState)\n",
+              mad_pso_async_tess_on(), mad_pso_async_convert_on());
+}
+/* pso-async-tess: build the geometry-emulation pipeline from its descriptors. With p->rlock held (mad_pso_realize), or before
+ * any other thread can see the pipeline. Published with release; a refusal leaves the placeholder (lazy 0, no rps). */
+static void mad_pso_geo_build_locked(struct mad_pso *p) {
+    struct mad_geo_job *j = p->geo;
+    obj_handle_t err = 0, built;
+    LONG n;
+    built = MTLDevice_newGeometryEmulationPipelineState(p->device_handle, &j->mp, &j->ge, &err);
+    if (err) mad_log_nserror("geometry-emulation pipeline", err);
+    p->geo = NULL;
+    free(j);
+    if (built) {
+        __atomic_store_n(&p->rps, built, __ATOMIC_RELEASE);   /* draws on other threads read rps with acquire (exec_draw) */
+        n = InterlockedIncrement(&g_pa_tess_built);
+        if (n <= 4 || !(n % 100))
+            d3d12_log("[madeira-d3d12] 0.1.748 pso-async-tess: %s pipeline built off the creating thread: vs '%s' gs '%s' ps '%s' (%ld so far)\n",
+                      p->gs_emu == 2 ? "DXIL tessellation" : "geometry", p->vs_name, p->gs_name, p->ps_name, (long)n);
+    } else {
+        __atomic_store_n(&p->lazy, 0, __ATOMIC_RELEASE);   /* draws with it are skipped from now on */
+        n = InterlockedIncrement(&g_pa_tess_failed);
+        if (n <= 8 || !(n % 100))
+            d3d12_log("[madeira-d3d12] 0.1.748 pso-async-tess: Metal refused the %s pipeline (vs '%s' gs '%s' ps '%s'); a placeholder whose draws are "
+                      "skipped (%ld so far)\n", p->gs_emu == 2 ? "DXIL tessellation" : "geometry", p->vs_name, p->gs_name, p->ps_name, (long)n);
+    }
+}
+/* pso-async-convert: the pipeline's private copy of its description (one block, freed with free; the root signature referenced). */
+static ULONG STDMETHODCALLTYPE rootsig_AddRef(ID3D12RootSignature *T);
+static ULONG STDMETHODCALLTYPE rootsig_Release(ID3D12RootSignature *T);
+static struct mad_conv_job *mad_conv_job_new(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc) {
+    const D3D12_INPUT_ELEMENT_DESC *src = desc->InputLayout.pInputElementDescs;
+    UINT ne = src ? desc->InputLayout.NumElements : 0, k;
+    SIZE_T vs = desc->VS.BytecodeLength, ps = desc->PS.pShaderBytecode ? desc->PS.BytecodeLength : 0, names = 0;
+    struct mad_conv_job *j;
+    D3D12_INPUT_ELEMENT_DESC *el;
+    unsigned char *at;
+    if (ne > 32 || vs > (64u << 20) || ps > (64u << 20)) return NULL;   /* converted at creation */
+    for (k = 0; k < ne; k++) names += (src[k].SemanticName ? strlen(src[k].SemanticName) : 0) + 1;
+    j = malloc(sizeof *j + (SIZE_T)ne * sizeof *el + vs + ps + names);
+    if (!j) return NULL;
+    j->desc = *desc;
+    el = (D3D12_INPUT_ELEMENT_DESC *)(j + 1);
+    at = (unsigned char *)(el + ne);
+    if (ne) memcpy(el, src, (SIZE_T)ne * sizeof *el);
+    j->desc.InputLayout.pInputElementDescs = ne ? el : NULL;
+    j->desc.InputLayout.NumElements = ne;
+    memcpy(at, desc->VS.pShaderBytecode, vs); j->desc.VS.pShaderBytecode = at; at += vs;
+    if (ps) memcpy(at, desc->PS.pShaderBytecode, ps);
+    j->desc.PS.pShaderBytecode = desc->PS.pShaderBytecode ? at : NULL; j->desc.PS.BytecodeLength = ps; at += ps;
+    for (k = 0; k < ne; k++) {
+        SIZE_T n = src[k].SemanticName ? strlen(src[k].SemanticName) : 0;
+        if (src[k].SemanticName) memcpy(at, src[k].SemanticName, n);
+        at[n] = 0;
+        el[k].SemanticName = src[k].SemanticName ? (const char *)at : NULL;
+        at += n + 1;
+    }
+    memset(&j->desc.GS, 0, sizeof j->desc.GS); memset(&j->desc.HS, 0, sizeof j->desc.HS); memset(&j->desc.DS, 0, sizeof j->desc.DS);
+    memset(&j->desc.StreamOutput, 0, sizeof j->desc.StreamOutput);
+    if (j->desc.pRootSignature) rootsig_AddRef(j->desc.pRootSignature);   /* the game may release it once the pipeline exists */
+    return j;
+}
+static void mad_conv_job_free(struct mad_conv_job *j) {
+    if (!j) return;
+    if (j->desc.pRootSignature) rootsig_Release(j->desc.pRootSignature);
+    free(j);
+}
+/* Eligible for pso-async-convert: a plain DXIL pipeline whose description the creating thread can check completely (formats). */
+static int mad_bc_is_dxbc(const void *bc, SIZE_T len);
+static int mad_pso_convert_defer_ok(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc) {
+    enum WMTPixelFormat pf; int is_depth; UINT i;
+    if (!mad_pso_async_convert_on() || !mad_pso_lazy_on() || !mad_pso_defer_ok()) return 0;
+    if (desc->GS.pShaderBytecode || desc->HS.pShaderBytecode || desc->DS.pShaderBytecode || desc->StreamOutput.NumEntries) return 0;
+    if (mad_bc_is_dxbc(desc->VS.pShaderBytecode, desc->VS.BytecodeLength) ||
+        (desc->PS.pShaderBytecode && mad_bc_is_dxbc(desc->PS.pShaderBytecode, desc->PS.BytecodeLength))) return 0;   /* the DXBC backend */
+    mad_dxil_dump_wanted(NULL);   /* reads dxil-dump once */
+    if (g_dxil_dump_state > 0) return 0;
+    for (i = 0; i < desc->NumRenderTargets && i < 8; i++) {   /* E_NOTIMPL stays the creating thread's answer */
+        if (desc->RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
+        if (!mad_map_texture_format(desc->RTVFormats[i], D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &pf, &is_depth) || is_depth) return 0;
+    }
+    if (desc->DSVFormat != DXGI_FORMAT_UNKNOWN &&
+        (!mad_map_texture_format(desc->DSVFormat, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, &pf, &is_depth) || !is_depth)) return 0;
+    return 1;
+}
+/* pso-async-convert: run the creating thread's conversion on the copy, with p->rlock held. 1: the drawn set holds the pipeline
+ * (build it now, as pso-drawn-set + pso-async would have queued it at creation). A refusal leaves the placeholder. */
+static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+                            int *ds_async, int *placeholder);
+static int mad_pso_convert_locked(struct mad_pso *p) {
+    struct mad_conv_job *j = p->conv;
+    int ds_async = 0, placeholder = 0;
+    HRESULT hr = mad_gps_fill(p->owner, p, &j->desc, &ds_async, &placeholder);
+    p->conv = NULL;
+    mad_conv_job_free(j);
+    if (FAILED(hr) || placeholder || (!p->lazy && !p->rps)) {
+        LONG n = InterlockedIncrement(&g_pa_conv_failed);
+        __atomic_store_n(&p->lazy, 0, __ATOMIC_RELEASE);   /* draws with it are skipped from now on */
+        if (n <= 8 || !(n % 100))
+            d3d12_log("[madeira-d3d12] 0.1.748 pso-async-convert: the pipeline did not convert off the creating thread (hr %#lx, vs '%s' ps '%s'); "
+                      "a placeholder whose draws are skipped (%ld so far)\n", (unsigned long)hr, p->vs_name, p->ps_name, (long)n);
+        return 0;
+    }
+    InterlockedIncrement(&g_pa_conv_done);
+    if (ds_async) InterlockedIncrement(&g_pds_async);
+    return ds_async;
+}
+/* D3D12PsoAsync's job for one pipeline (draw: it came off the draw queue). 1 built, 0 failed, 2 converted and left lazy: no draw
+ * waited for it and the drawn set does not hold it, so it is queueable again (async_q 0) and a later draw builds it. A draw that
+ * arrived during the conversion set conv_wait before it read async_q; this reads conv_wait after async_q is 0 again, both with
+ * full barriers, so either that draw queued it itself or the build runs here. */
+static int mad_pso_async_build(struct mad_pso *p, int draw) {
+    int conv = 0, ds = 0;
+    AcquireSRWLockExclusive(&p->rlock);
+    if (p->conv && !p->rps && p->lazy) { conv = 1; ds = mad_pso_convert_locked(p); }
+    ReleaseSRWLockExclusive(&p->rlock);
+    if (conv && !draw && !ds && p->lazy && !p->rps) {
+        InterlockedExchange(&p->async_q, 0);
+        if (!InterlockedCompareExchange(&p->conv_wait, 0, 0)) return 2;
+    }
+    return mad_pso_realize(p) ? 1 : 0;
 }
 /* madeira-m5 0.1.729: enqueue a vertex-stride variant onto D3D12PsoAsync (called with p->var_lock held). 1 = queued/already queued. */
 static int mad_pso_var_async_queue_locked(struct mad_pso *p, const UINT strides[16]) {
@@ -10515,12 +10698,15 @@ static void exec_draw(struct mad_exec *e, const struct mad_cmd *c) {
      * (Astra). An engine that zeroes the count of a culled draw would have drawn
      * one instance of it. Not a skip: there is nothing to draw. */
     if ((c->kind == MC_DRAW && !c->u.draw.icount) || (c->kind == MC_DRAW_INDEXED && !c->u.drawi.inst)) { InterlockedIncrement(&g_zero_inst); return; }
-    if (e->pso && !e->pso->rps && e->pso->lazy) {
+    if (e->pso && !__atomic_load_n(&e->pso->rps, __ATOMIC_ACQUIRE) && e->pso->lazy) {
+        /* madeira-m5 0.1.748: noted before async_q is read (full barrier), for a pso-async-convert conversion in progress */
+        if (!e->pso->conv_wait) InterlockedExchange(&e->pso->conv_wait, 1);
         if (!e->pso->tess && mad_pso_async_on() && mad_pso_async_queue(e->pso, 1)) {
-            if (!e->pso->rps) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }   /* pso-async: still being built */
+            if (!__atomic_load_n(&e->pso->rps, __ATOMIC_ACQUIRE)) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }   /* pso-async: still being built */
         } else mad_pso_realize(e->pso);
     }
-    if (!e->pso || (!e->pso->rps && !e->pso->tess)) {   /* ml1086: a tessellation pipeline may have no plain pipeline */
+    /* madeira-m5 0.1.748: acquire: what pso-async-tess / pso-async-convert wrote before publishing rps is read below */
+    if (!e->pso || (!__atomic_load_n(&e->pso->rps, __ATOMIC_ACQUIRE) && !e->pso->tess)) {   /* ml1086: a tessellation pipeline may have no plain pipeline */
         if (!said_nopso++) d3d12_log("[madeira-d3d12] draw without a pipeline state; skipped\n");
         MAD_SKIP(e);
         return;
@@ -13225,7 +13411,7 @@ static void mad_exec_list(struct mad_queue *q, struct mad_list *l, obj_handle_t 
             int tess = 0; UINT nfull = 0;   /* 0.1.719 [perf]: records replayed one by one */
             if (!c->u.ind.args || !c->u.ind.args->buffer) { e.skipped++; break; }
             exec_indirect_probe(&e, c);   /* madeira-bcd: diagnostics, every 3 s per pipeline */
-            if (c->kind != MC_DISPATCH_INDIRECT && e.pso && e.pso->gs_emu == 2)   /* madeira-bcd */
+            if (c->kind != MC_DISPATCH_INDIRECT && e.pso && e.pso->gs_emu == 2 && __atomic_load_n(&e.pso->rps, __ATOMIC_ACQUIRE))   /* madeira-bcd; 0.1.748: not while pso-async-tess builds it (its draws are skipped) */
                 tess = exec_tess_indirect_prep(&e, c, &toff);
             for (k = 0; k < c->u.ind.count; k++) {
                 unsigned drawn = e.draws;
@@ -14172,8 +14358,13 @@ static void mad_perf_present(void) {
                       (long)g_pds_lazy_known, (long)g_pds_n, (long)g_pds_added, (long)g_pds_saved);
         if (g_pso_async > 0)   /* madeira-m5 0.1.746: pso-async in every report (the worker's own line is throttled to its 1st and every 250th build) */
             d3d12_log("[perf] pso-async (cumulative): %ld pipelines built off the render thread (%ld failed, %ld waiting, %ld built at the draw with the queue full); "
-                      "%ld draws skipped while their pipeline was being built\n", (long)g_pa_built, (long)g_pa_failed,
-                      (long)(g_pa_queued - g_pa_built - g_pa_failed), (long)g_pa_inline, (long)g_pa_skips);
+                      "%ld draws skipped while their pipeline was being built; 0.1.748 pso-async-tess: %ld tessellation/geometry pipelines queued at "
+                      "creation (%ld built, %ld refused by Metal, %ld built at creation: queue full); pso-async-convert: %ld pipelines queued for "
+                      "conversion at creation (%ld converted, %ld refused by the converter, %ld left lazy until a draw, %ld converted at creation: "
+                      "queue full)\n", (long)g_pa_built, (long)g_pa_failed,
+                      (long)(g_pa_queued - g_pa_built - g_pa_failed - g_pa_conv_only), (long)g_pa_inline, (long)g_pa_skips,
+                      (long)g_pa_tess_q, (long)g_pa_tess_built, (long)g_pa_tess_failed, (long)g_pa_tess_full,
+                      (long)g_pa_conv_q, (long)g_pa_conv_done, (long)g_pa_conv_failed, (long)g_pa_conv_only, (long)g_pa_conv_full);
         if (g_perf_presents) {   /* madeira-m5 cb-coalesce, and 0.1.716 P4c: every commit by its cause (with cb-coalesce off too, for the A/B) */
             double np = (double)g_perf_presents;
             LONG w[MAD_FLUSH_N], tot = InterlockedExchange(&g_flush_total, 0), tagged = 0, other; unsigned k;
@@ -20075,6 +20266,8 @@ static ULONG STDMETHODCALLTYPE pso_Release(ID3D12PipelineState *T) {
         free(p->il_tag);   /* madeira-bcd skin-check-trace */
         mad_tess_free(d, p->tess);         /* ml1083 */
         mad_tess_free(d, p->tess_strip);   /* ml1147b */
+        free(p->geo);                      /* madeira-m5 0.1.748 pso-async-tess: never built (no draw came; the queue was full) */
+        mad_conv_job_free(p->conv);        /* madeira-m5 0.1.748 pso-async-convert: never converted (the same), its root signature reference too */
         free(p);
     }
     return (ULONG)n;
@@ -24417,9 +24610,10 @@ static HRESULT STDMETHODCALLTYPE device_CreateGraphicsPipelineState(ID3D12Device
             LONG s = InterlockedIncrement(&g_gps_slow);
             do worst = g_gps_worst; while (worst < dt && InterlockedCompareExchange64(&g_gps_worst, dt, worst) != worst);
             if (s <= 32 || !(s % 100))
-                d3d12_log("[madeira-d3d12] slow CreateGraphicsPipelineState #%ld: tid %04lx %.1f ms (conversion %.1f ms, Metal build %.1f ms%s%s%s)\n",
+                d3d12_log("[madeira-d3d12] slow CreateGraphicsPipelineState #%ld: tid %04lx %.1f ms (conversion %.1f ms, Metal build %.1f ms%s%s%s%s)\n",
                           (long)s, (unsigned long)GetCurrentThreadId(), 1000.0 * dt / tf, 1000.0 * pr.conv / tf, 1000.0 * pr.build / tf,
                           pr.tess ? ", tessellation/geometry built at creation" : "",
+                          pr.defer == 1 ? ", 0.1.748 tessellation/geometry queued" : pr.defer == 2 ? ", 0.1.748 conversion queued" : "",
                           pr.drawn == 1 ? ", pso-drawn-set built inline" : pr.drawn == 2 ? ", pso-drawn-set queued" : "",
                           FAILED(hr) ? ", failed" : "");
         }
@@ -24430,27 +24624,12 @@ static HRESULT STDMETHODCALLTYPE device_CreateGraphicsPipelineState(ID3D12Device
 static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **out) {
     struct mad_device *d = (struct mad_device *)This;
-    struct mad_rootsig *rs;
     struct mad_pso *p;
-    struct WMTRenderPipelineInfo rp;
-    struct WMTVertexDescriptorInfo vd;
-    struct WMTDepthStencilInfo dsi;
-    struct madeira_ir_vs_input vsin[32];
-    unsigned nvsin = 0, i;
-    int has_vd = 0, is_depth;
-    static unsigned said_inputs, said_pso;
-    struct mad_lzkey lzv, lzp;   /* madeira-bcd pso-lazy-libs */
-    int lz_on;
-    UINT64 dk_vs[2] = { 0, 0 }, dk_ps[2] = { 0, 0 }; int ds_on;   /* madeira-m5 0.1.719 pso-drawn-set: the stages' shader-cache keys */
-    int ds_hit = 0, ds_async = 0;   /* madeira-m5 0.1.746: in the drawn set; and built by D3D12PsoAsync instead of here */
+    int ds_async = 0, placeholder = 0;   /* madeira-m5 0.1.746: in the drawn set and built by D3D12PsoAsync instead of here (mad_gps_fill) */
     struct mad_gps_probe *gps = mad_gps_probe_cur();   /* madeira-m5 0.1.746: the slow-creation line's split (NULL: not counted) */
     HRESULT hr;
     if (!desc || !out) return E_INVALIDARG;
     if (!desc->VS.pShaderBytecode) { d3d12_log("[madeira-d3d12] pipeline has no vertex shader\n"); return E_INVALIDARG; }
-    memset(&lzv, 0, sizeof lzv); memset(&lzp, 0, sizeof lzp);
-    lz_on = mad_lzlib_on() && mad_pso_lazy_on() && !desc->GS.pShaderBytecode && !desc->HS.pShaderBytecode &&
-            !desc->DS.pShaderBytecode;   /* a plain pipeline: built at its first draw */
-    ds_on = !desc->GS.pShaderBytecode && !desc->HS.pShaderBytecode && !desc->DS.pShaderBytecode && mad_pso_lazy_on() && mad_pso_drawn_on() > 0;
     if (desc->GS.pShaderBytecode || desc->HS.pShaderBytecode || desc->DS.pShaderBytecode) {   /* ml926: stages this runtime cannot run yet */
         static unsigned said; if (said++ < 12)
             d3d12_log("[madeira-d3d12] pipeline carries %s%s%s (%u/%u/%u bytes) which this runtime DROPS; VS %u B, PS %u B\n",
@@ -24458,7 +24637,6 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                       (unsigned)desc->GS.BytecodeLength, (unsigned)desc->HS.BytecodeLength, (unsigned)desc->DS.BytecodeLength,
                       (unsigned)desc->VS.BytecodeLength, (unsigned)desc->PS.BytecodeLength);
     }
-    rs = (struct mad_rootsig *)desc->pRootSignature;
     mad_resolve_target(d);
 
     p = calloc(1, sizeof *p);
@@ -24479,7 +24657,75 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
     } else {
         InterlockedIncrement(&g_pso_uav_used_n);
     }
+    /* madeira-m5 0.1.748 pso-async-convert (see mad_pso_realize): a plain DXIL pipeline keeps a copy of its description and is
+     * converted by D3D12PsoAsync. Queued before pso_QI, so a full queue converts it here exactly as before (failures included);
+     * the worker may start at once: nothing below writes the pipeline but its reference count. */
+    if (mad_pso_convert_defer_ok(desc) && (p->conv = mad_conv_job_new(desc)) != NULL) {
+        p->lazy = 1; p->device_handle = d->mtl_device;
+        if (mad_pso_async_queue(p, 0)) {
+            InterlockedIncrement(&g_pa_conv_q);
+            if (gps) gps->defer = 2;
+            hr = pso_QI((ID3D12PipelineState *)p, riid, out);
+            pso_Release((ID3D12PipelineState *)p);
+            return hr;
+        }
+        InterlockedIncrement(&g_pa_conv_full);
+        mad_conv_job_free(p->conv); p->conv = NULL; p->lazy = 0; p->device_handle = 0;
+    }
+    hr = mad_gps_fill(d, p, desc, &ds_async, &placeholder);
+    if (FAILED(hr)) { pso_Release((ID3D12PipelineState *)p); return hr; }
+    if (placeholder) {   /* madeira-bcd pso-placeholder (mad_gps_fill) */
+        hr = pso_QI((ID3D12PipelineState *)p, riid, out);
+        pso_Release((ID3D12PipelineState *)p);
+        return hr;
+    }
+    hr = pso_QI((ID3D12PipelineState *)p, riid, out);
+    /* madeira-m5 0.1.746 pso-drawn-set + pso-async: the pipeline is complete (descriptors, vertex layout, var_lock, libraries
+     * let go or kept), so the worker's mad_pso_realize can run from here on. FIFO behind earlier prebuilds; a draw that needs it
+     * first promotes it and is skipped until it is built (mad_pso_async_queue(p, 1)), as for any lazy pipeline. With the queue
+     * full it stays lazy and its first draw builds it. */
+    if (ds_async && SUCCEEDED(hr)) {
+        if (mad_pso_async_queue(p, 0)) InterlockedIncrement(&g_pds_async);
+        else InterlockedIncrement(&g_pds_async_full);
+    }
+    /* madeira-m5 0.1.748 pso-async-tess: a DXIL geometry-emulation pipeline complete but for its Metal build (mad_gps_fill), queued
+     * like the drawn-set ones above; with the queue full it is built here, as before. */
+    if (p->geo && SUCCEEDED(hr)) {
+        if (mad_pso_async_queue(p, 0)) InterlockedIncrement(&g_pa_tess_q);
+        else {
+            InterlockedIncrement(&g_pa_tess_full);
+            AcquireSRWLockExclusive(&p->rlock);
+            if (p->geo) mad_pso_geo_build_locked(p);
+            ReleaseSRWLockExclusive(&p->rlock);
+        }
+    }
+    pso_Release((ID3D12PipelineState *)p);
+    return hr;
+}
 
+/* madeira-m5 0.1.748: the conversion and everything that follows from it, for device_CreateGraphicsPipelineState_impl and, with
+ * pso-async-convert, for D3D12PsoAsync on the pipeline's own copy of its description (mad_pso_convert_locked, under p->rlock).
+ * S_OK, or the error the creation returns (the caller releases the pipeline); *placeholder: a stage did not convert and
+ * pso-placeholder returns the pipeline as a placeholder; *ds_async_out: the drawn set holds it and D3D12PsoAsync builds it. */
+static HRESULT mad_gps_fill(struct mad_device *d, struct mad_pso *p, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc,
+                            int *ds_async_out, int *placeholder) {
+    struct mad_rootsig *rs = (struct mad_rootsig *)desc->pRootSignature;
+    struct WMTRenderPipelineInfo rp;
+    struct WMTVertexDescriptorInfo vd;
+    struct WMTDepthStencilInfo dsi;
+    struct madeira_ir_vs_input vsin[32];
+    unsigned nvsin = 0, i;
+    int has_vd = 0, is_depth;
+    static unsigned said_inputs, said_pso;
+    struct mad_lzkey lzv, lzp;   /* madeira-bcd pso-lazy-libs */
+    int lz_on;
+    UINT64 dk_vs[2] = { 0, 0 }, dk_ps[2] = { 0, 0 }; int ds_on;   /* madeira-m5 0.1.719 pso-drawn-set: the stages' shader-cache keys */
+    int ds_hit = 0, ds_async = 0;   /* madeira-m5 0.1.746: in the drawn set; and built by D3D12PsoAsync instead of here */
+    struct mad_gps_probe *gps = mad_gps_probe_cur();   /* madeira-m5 0.1.746: the slow-creation line's split (NULL: not counted, or D3D12PsoAsync) */
+    memset(&lzv, 0, sizeof lzv); memset(&lzp, 0, sizeof lzp);
+    lz_on = mad_lzlib_on() && mad_pso_lazy_on() && !desc->GS.pShaderBytecode && !desc->HS.pShaderBytecode &&
+            !desc->DS.pShaderBytecode;   /* a plain pipeline: built at its first draw */
+    ds_on = !desc->GS.pShaderBytecode && !desc->HS.pShaderBytecode && !desc->DS.pShaderBytecode && mad_pso_lazy_on() && mad_pso_drawn_on() > 0;
     {
         struct madeira_ir_loc locs[MAD_LOC_MAX]; unsigned nl = 0;
         if (!desc->GS.pShaderBytecode && desc->HS.pShaderBytecode && desc->DS.pShaderBytecode &&
@@ -24491,7 +24737,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             struct madeira_ir_input_layout *L = mad_scratch_calloc(1, sizeof *L);   /* madeira-m5 0.1.717 conv-scratch-heap: freed below, in this call */
             struct mad_convert_opts ov, og;
             char gsname[64];
-            if (!L) { pso_Release((ID3D12PipelineState *)p); return E_OUTOFMEMORY; }
+            if (!L) return E_OUTOFMEMORY;
             mad_build_input_layout(desc, p, L);
             memset(&ov, 0, sizeof ov); ov.gs_emulation = 1; ov.topology = (UINT)desc->PrimitiveTopologyType; ov.layout = L->n ? L : NULL;
             ov.lib2_out = &p->si_lib; ov.vs_output_size = &p->gs_vertex_size; ov.name_out = p->vs_name; ov.name_cap = sizeof p->vs_name;
@@ -24529,7 +24775,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         struct mad_air_out air_vs;
         struct mad_convert_opts ov2;
         char vsentry[MADEIRA_IR_ENTRY_MAX];
-        if (!LV) { pso_Release((ID3D12PipelineState *)p); return E_OUTOFMEMORY; }
+        if (!LV) return E_OUTOFMEMORY;
         mad_build_input_layout(desc, p, LV);
         memset(&air_vs, 0, sizeof air_vs);
         memset(&ov2, 0, sizeof ov2);
@@ -24551,7 +24797,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                 p->air_slot_mask = air_vs.slot_mask;   /* ml1011 */
                 if (air_vs.nranges) {
                     p->air = malloc((size_t)air_vs.nranges * sizeof *p->air);
-                    if (!p->air) { pso_Release((ID3D12PipelineState *)p); return E_OUTOFMEMORY; }
+                    if (!p->air) return E_OUTOFMEMORY;
                     memcpy(p->air, air_vs.ranges, (size_t)air_vs.nranges * sizeof *p->air);
                     p->nair = air_vs.nranges;
                 }
@@ -24631,7 +24877,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                     p->ps_arg_qwords = air_ps.arg_qwords; p->ps_nair = 0;
                     if (air_ps.nranges) {
                         p->ps_air = malloc((size_t)air_ps.nranges * sizeof *p->ps_air);
-                        if (!p->ps_air) { pso_Release((ID3D12PipelineState *)p); return E_OUTOFMEMORY; }
+                        if (!p->ps_air) return E_OUTOFMEMORY;
                         memcpy(p->ps_air, air_ps.ranges, (size_t)air_ps.nranges * sizeof *p->ps_air);
                         p->ps_nair = air_ps.nranges;
                     }
@@ -24641,13 +24887,11 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                     if (p->backend != MADEIRA_IR_BACKEND_AIRCONV) {
                         d3d12_log("[madeira-d3d12] ml1011 mixed-backend pipeline (VS=%s, PS=sm5/dxbc); refused\n",
                                   p->backend == MADEIRA_IR_BACKEND_AIRCONV ? "sm5/dxbc" : "dxil");
-                        pso_Release((ID3D12PipelineState *)p);
                         return E_FAIL;
                     }
                 } else {
                     if (p->backend == MADEIRA_IR_BACKEND_AIRCONV) {
                         d3d12_log("[madeira-d3d12] ml1011 mixed-backend pipeline (VS=sm5/dxbc, PS=dxil); refused\n");
-                        pso_Release((ID3D12PipelineState *)p);
                         return E_FAIL;
                     }
                     mad_apply_reflected_layout(p, rs, locs, nl, "PS");
@@ -24675,11 +24919,10 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             if (n <= 16 || !(n % 500))
                 d3d12_log("[madeira-d3d12] pso-placeholder: the %s stage did not convert; returning a placeholder "
                           "pipeline whose draws are skipped (%ld so far)\n", !p->vs_fn ? "vertex" : "pixel", (long)n);
-            hr = pso_QI((ID3D12PipelineState *)p, riid, out);
-            pso_Release((ID3D12PipelineState *)p);
-            return hr;
+            *placeholder = 1;   /* madeira-m5 0.1.748: returned by the caller */
+            return S_OK;
         }
-        pso_Release((ID3D12PipelineState *)p); return E_FAIL;
+        return E_FAIL;
     }
 
     /* Input layout -> vertex descriptor, through the attribute indices the
@@ -24765,7 +25008,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         if (desc->RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
         if (!mad_map_texture_format(desc->RTVFormats[i], D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &pf, &is_depth) || is_depth) {
             d3d12_log("[madeira-d3d12] pipeline render target %u format %u is not supported\n", i, (unsigned)desc->RTVFormats[i]);
-            pso_Release((ID3D12PipelineState *)p); return E_NOTIMPL;
+            return E_NOTIMPL;
         }
         rp.colors[i].pixel_format = pf;
         rp.colors[i].blending_enabled = (b->BlendEnable != 0) && !mad_format_is_int(desc->RTVFormats[i]);
@@ -24799,7 +25042,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         enum WMTPixelFormat pf;
         if (!mad_map_texture_format(desc->DSVFormat, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, &pf, &is_depth) || !is_depth) {
             d3d12_log("[madeira-d3d12] pipeline depth format %u is not supported\n", (unsigned)desc->DSVFormat);
-            pso_Release((ID3D12PipelineState *)p); return E_NOTIMPL;
+            return E_NOTIMPL;
         }
         rp.depth_pixel_format = pf;
         p->uses_depth = 1;
@@ -24830,23 +25073,31 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             ge.max_tessellation_factor = p->dt.max_factor; ge.tessellation = 1;
             ge.gs_max_input_primitives = p->dt.mesh_prims;
         }
-        /* madeira-m5 0.1.746: geometry-emulation and DXIL tessellation pipelines stay built HERE, at creation. They have no lazy
-         * descriptor to build from later (mad_pso_realize builds plain render pipelines only), and whether Metal takes one
-         * decides at once whether this pipeline gets a plain vertex pipeline below (gs_emu = 0) or a placeholder; deferring it
-         * would change what the game's draws bind. Their cost is in the slow-creation line ("tessellation/geometry"). */
-        {
-            UINT64 b0 = mad_tick();
-            p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);
-            if (gps) { gps->build += (LONG64)(mad_tick() - b0); gps->tess = 1; }
+        /* madeira-m5 0.1.746: geometry-emulation and DXIL tessellation pipelines were built HERE, at creation (17 of 0.1.747's 32
+         * slow creations, up to 267 ms on the main thread). madeira-m5 0.1.748 pso-async-tess: with pso-async they keep these
+         * descriptors (mad_geo_job; the libraries stay the pipeline's own) and are built by D3D12PsoAsync (mad_pso_realize), queued
+         * once the pipeline is complete (device_CreateGraphicsPipelineState_impl); one Metal refuses is a placeholder there. With
+         * pso-async-tess = 0, a frame capture or sync diagnostics they are built here, and whether Metal takes one decides at once
+         * whether it gets a plain vertex pipeline below (gs_emu = 0) or a placeholder. */
+        if (mad_pso_async_tess_on() && mad_pso_defer_ok() && (p->geo = malloc(sizeof *p->geo)) != NULL) {
+            p->geo->mp = mp; p->geo->ge = ge;
+            p->lazy = 1; p->device_handle = d->mtl_device;   /* draws promote it and are skipped until rps is published */
+            if (gps) gps->defer = 1;
+        } else {
+            {
+                UINT64 b0 = mad_tick();
+                p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);
+                if (gps) { gps->build += (LONG64)(mad_tick() - b0); gps->tess = 1; }
+            }
+            if (err) mad_log_nserror("geometry-emulation pipeline", err);
+            { static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] geometry pipeline %s: vs '%s' gs '%s' ps '%s' (vertex %u B, %u prims/tg, %u targets)\n",
+                                                            p->rps ? "created" : "FAILED", ge.vertex_function, ge.geometry_function, ge.fragment_function,
+                                                            p->gs_vertex_size, p->gs_max_prims, desc->NumRenderTargets); }
+            if (!p->rps && p->gs_emu == 2) {   /* the placeholder below takes it */
+                static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] DXIL tessellation pipeline: Metal refused it (vs '%s' ps '%s')\n", p->vs_name, p->ps_name);
+                p->gs_emu = 0;
+            } else if (!p->rps) { p->gs_emu = 0; d3d12_log("[madeira-d3d12] geometry pipeline: falling back to a plain vertex pipeline (geometry shader DROPPED)\n"); }
         }
-        if (err) mad_log_nserror("geometry-emulation pipeline", err);
-        { static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] geometry pipeline %s: vs '%s' gs '%s' ps '%s' (vertex %u B, %u prims/tg, %u targets)\n",
-                                                        p->rps ? "created" : "FAILED", ge.vertex_function, ge.geometry_function, ge.fragment_function,
-                                                        p->gs_vertex_size, p->gs_max_prims, desc->NumRenderTargets); }
-        if (!p->rps && p->gs_emu == 2) {   /* the placeholder below takes it */
-            static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] DXIL tessellation pipeline: Metal refused it (vs '%s' ps '%s')\n", p->vs_name, p->ps_name);
-            p->gs_emu = 0;
-        } else if (!p->rps) { p->gs_emu = 0; d3d12_log("[madeira-d3d12] geometry pipeline: falling back to a plain vertex pipeline (geometry shader DROPPED)\n"); }
     }
     /* ml1086: a hull+domain pipeline gets NO plain vertex pipeline. Its pixel
      * shader is fed by the domain shader, so the VS->PS pairing Metal checks
@@ -24944,7 +25195,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             mad_gsx_build(d, rs, p, desc, &rp, 1);
         if (gps) { gps->build += (LONG64)(mad_tick() - b0) - (gps->conv - c0); gps->tess = 1; }
     }
-    if (!p->rps && !p->tess && !p->tess_strip && desc->GS.pShaderBytecode && desc->GS.BytecodeLength) {
+    if (!p->rps && !p->geo && !p->tess && !p->tess_strip && desc->GS.pShaderBytecode && desc->GS.BytecodeLength) {   /* 0.1.748: not one pso-async-tess builds */
         /* ml1138: a geometry-shader pipeline we cannot build becomes a PLACEHOLDER
          * (draws with it are skipped and counted), not E_FAIL. UE5 creates
          * pipelines asynchronously; an E_FAIL for its WriteToSlice pipelines on the
@@ -24967,7 +25218,6 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         d3d12_log("[madeira-d3d12] newRenderPipelineState failed (%u targets, depth %u, %u input elements%s)\n",
                   desc->NumRenderTargets, (unsigned)desc->DSVFormat, desc->InputLayout.NumElements,
                   p->has_tess ? ", tessellation" : "");
-        pso_Release((ID3D12PipelineState *)p);
         return E_FAIL;
     }
     if (has_vd && (p->rps || p->lazy)) { if (!p->lazy && !p->lz) p->rp = rp; p->vd = vd; p->has_vd = 1; p->device_handle = d->mtl_device; InitializeCriticalSection(&p->var_lock); }
@@ -25014,17 +25264,8 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
      * until then (pso-warm, above, holds its own references to the functions) */
     /* (0.1.746: not one queued for D3D12PsoAsync, whose libraries are in hand: the worker builds with them, no read-back) */
     if (lz_on && p->lazy && !p->rps && !p->lz && !ds_async && mad_lzlib_can_drop(p, &lzv, &lzp)) mad_lzlib_drop(p, &lzv, &lzp);
-    hr = pso_QI((ID3D12PipelineState *)p, riid, out);
-    /* madeira-m5 0.1.746 pso-drawn-set + pso-async: the pipeline is complete (descriptors, vertex layout, var_lock, libraries
-     * let go or kept), so the worker's mad_pso_realize can run from here on. FIFO behind earlier prebuilds; a draw that needs it
-     * first promotes it and is skipped until it is built (mad_pso_async_queue(p, 1)), as for any lazy pipeline. With the queue
-     * full it stays lazy and its first draw builds it. */
-    if (ds_async && SUCCEEDED(hr)) {
-        if (mad_pso_async_queue(p, 0)) InterlockedIncrement(&g_pds_async);
-        else InterlockedIncrement(&g_pds_async_full);
-    }
-    pso_Release((ID3D12PipelineState *)p);
-    return hr;
+    *ds_async_out = ds_async;
+    return S_OK;
 }
 
 
@@ -28067,6 +28308,7 @@ __declspec(dllexport) HRESULT WINAPI MadeiraD3D12CreateDevice(IUnknown *adapter,
                   d->gpu_event ? "delivered asynchronously" : "synchronous (old behaviour)");
     }
     mad_list_handoff_on();   /* madeira-m5 0.1.747: logs "0.1.747 list-handoff = N" once */
+    mad_pso_async_748_log();   /* madeira-m5 0.1.748: logs "0.1.748 pso-async-tess = N pso-async-convert = N" once */
     if (d->mtl_device && d->mtl_queue) {
         struct WMTBufferInfo nbi;
         d->resset = MTLDevice_newResidencySet(d->mtl_device, 4096);

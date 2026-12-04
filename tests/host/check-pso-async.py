@@ -55,7 +55,7 @@ def between(text, a, b):
 # ---- 1. source
 realize = between(src, "static obj_handle_t mad_pso_realize(struct mad_pso *p) {", "\n}\n")
 prebuild = between(src, "static void mad_prebuild_lists(UINT count", "\n}\n")
-gate = between(src, "    if (e->pso && !e->pso->rps && e->pso->lazy) {\n        if (!e->pso->tess && mad_pso_async_on()", "    if (!e->pso || (!e->pso->rps && !e->pso->tess)) {")
+gate = between(src, "    if (e->pso && !__atomic_load_n(&e->pso->rps, __ATOMIC_ACQUIRE) && e->pso->lazy) {", "    /* madeira-m5 0.1.748: acquire:")
 check("the key is read once, default 0, and only with pso-lazy",
       'mad_pso_lazy_on() && mad_cfg_int_pe("pso-async", 0) > 0' in src and src.count('"pso-async"') == 1 and "static int g_pso_async = -1;" in src)
 check("mad_pso_realize builds into a local and publishes rps after a memory barrier",
@@ -65,7 +65,7 @@ check("mad_prebuild_lists hands only render pipelines to the queue, before they 
       and prebuild.index("mad_pso_async_queue(p, 0)") < prebuild.index("v[n++] = p"))
 check("exec_draw: tessellation pipelines and a refused queue build inline as before (else branch), a queued one is skipped until built",
       "} else mad_pso_realize(e->pso);" in gate and "!e->pso->tess && mad_pso_async_on()" in gate
-      and "mad_pso_async_queue(e->pso, 1)" in gate and "if (!e->pso->rps) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }" in gate)
+      and "mad_pso_async_queue(e->pso, 1)" in gate and "if (!__atomic_load_n(&e->pso->rps, __ATOMIC_ACQUIRE)) { InterlockedIncrement(&g_pa_skips); MAD_SKIP(e); return; }" in gate)
 check("the queue holds a reference that the worker drops after the build",
       "InterlockedIncrement(&p->refs);   /* the worker releases it once the pipeline is built */" in src
       and "pso_Release((ID3D12PipelineState *)it.p);   /* the queue's reference */" in src)
@@ -77,7 +77,7 @@ cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("clang++") or
 if not cxx:
     print("SKIP: no C++ compiler for the behaviour part")
 else:
-    queue = between(src, "#define MAD_PA_MAX 2048", "/* madeira-bcd: PARALLEL FIRST USE.")
+    queue = between(src, "#define MAD_PA_MAX 2048", "/* madeira-m5 0.1.748 pso-async-tess") + between(src, "/* madeira-m5 0.1.729: enqueue a vertex-stride variant", "/* madeira-bcd: PARALLEL FIRST USE.")
     harness = r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -93,7 +93,7 @@ typedef unsigned int UINT; typedef int32_t LONG; typedef uint32_t ULONG; typedef
 #define STDMETHODCALLTYPE
 #define INFINITE 0xFFFFFFFFu
 struct ID3D12PipelineState;
-struct mad_pso { obj_handle_t rps; int lazy; int tess; volatile LONG async_q; LONG refs; int builds; int fail; UINT var_q[16][16]; unsigned nvar_q; LONG order; UINT built_stride; };
+struct mad_pso { obj_handle_t rps; int lazy; int tess; volatile LONG async_q; volatile LONG conv_wait; LONG refs; int builds; int fail; UINT var_q[16][16]; unsigned nvar_q; LONG order; UINT built_stride; };
 /* --- Win32 fakes --- */
 typedef struct { pthread_mutex_t m; } SRWLOCK;
 #define SRWLOCK_INIT { PTHREAD_MUTEX_INITIALIZER }
@@ -146,6 +146,8 @@ static obj_handle_t mad_pso_realize(struct mad_pso *p) {
   __sync_synchronize(); p->rps = 7;
   return p->rps;
 }
+static volatile LONG g_pa_conv_only;
+static int mad_pso_async_build(struct mad_pso *p, int draw) { (void)draw; return mad_pso_realize(p) ? 1 : 0; }
 static ULONG STDMETHODCALLTYPE pso_Release(ID3D12PipelineState *T);
 '''
     tail = r'''

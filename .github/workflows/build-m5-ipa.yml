@@ -95,6 +95,7 @@ jobs:
           python3 tests/host/check-cef-rehold-and-walk.py
           python3 tests/host/check-hitch-01746.py
           python3 tests/host/check-list-handoff-01747.py
+          python3 tests/host/check-pso-async-01748.py
           python3 tests/host/check-sched-hints.py
           python3 tests/host/check-ota-variants.py
           python3 tests/host/check-notices.py
