@@ -181,7 +181,7 @@ check("a draw before the build promotes it and is skipped (unchanged draw-time p
 check("DXIL tessellation / geometry-emulation pipelines keep their synchronous creation branch, timed and flagged for the slow-creation line",
       in_order(gps_impl, "if (p->gs_emu) {", "UINT64 b0 = mad_tick();", "p->rps = MTLDevice_newGeometryEmulationPipelineState(d->mtl_device, &mp, &ge, &err);",
                "if (gps) { gps->build += (LONG64)(mad_tick() - b0); gps->tess = 1; }", "if (!p->rps && p->gs_emu == 2) {", "p->gs_emu = 0;",
-               "if (!p->gs_emu && !p->has_tess) {")
+               "if (!p->gs_emu && !p->has_tess && !gs_object_library) {")
       and gps_impl.count("gps->tess = 1;") == 3)
 report = pe[pe.find('"[perf] pso-drawn-set: %ld keys loaded'):]
 check("pso-drawn-set's report counts the queued and the queue-full pipelines; pso-async prints its totals in every report",

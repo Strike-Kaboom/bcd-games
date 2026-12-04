@@ -28,6 +28,7 @@
  * it. It is set only when x64-leaf = 1 and no diagnostic mode that hooks these methods (desc-guard
  * and the other sync diagnostics, static-cbv, view-census, trace-buffer-size) was selected at device creation. */
 #define MAD_X64L_OK                 1
+#define MAD_X64L_LIST_NO_USED       2   /* 0.1.749 Phase F: !mad_needs_used_list(d) (res-untracked + resset) */
 #define MAD_X64L_FENCE_CC2          2   /* 0.1.729: fence created under cb-coalesce >= 2 (value-aware deferred poll) */
 #define MAD_X64L_DEV_RAW_TYPED      2   /* 0.1.729: device has raw-typed-views enabled (SRV leaf skips raw/struct buf fast path) */
 #define MAD_X64L_DEV_SMP_CACHE      4   /* 0.1.729: device allows x64 lock-free sampler cache (sampler-cache=1 && !sampler-census) */
@@ -58,8 +59,10 @@
 #define MAD_X64L_MC_DISPATCH       23
 #define MAD_X64L_MC_ROOTSIG        25
 #define MAD_X64L_MC_STENCIL_REF    27
+#define MAD_X64L_MC_ROOT_CONST     26   /* 0.1.749 Phase F */
 #define MAD_X64L_MC_CROOTSIG       28
 #define MAD_X64L_MC_CROOT          29
+#define MAD_X64L_MC_CROOT_CONST    30   /* 0.1.749 Phase F */
 #define MAD_X64L_MC_BARRIER        34   /* 0.1.729 Phase E */
 #define MAD_X64L_MC_DISCARD        36   /* 0.1.729 Phase E */
 #define MAD_X64L_IB_U16            0    /* WMTIndexTypeUInt16 */
@@ -108,7 +111,9 @@
 #define MAD_X64L_LIST_LAZY_PSO_OFF 100
 #define MAD_X64L_LIST_NRINGS_OFF   128
 #define MAD_X64L_LIST_RING_USED_OFF 132
+#define MAD_X64L_LIST_CDATA_OFF    152
 #define MAD_X64L_LIST_NCDATA_OFF   160
+#define MAD_X64L_LIST_CDCAP_OFF    164
 
 /* struct mad_alloc (0.1.728 Phase D) */
 #define MAD_X64L_ALLOC_RECORDING_OFF 36
@@ -167,6 +172,7 @@ struct mad_x64l_cmd {
     union {
         void *pso;
         struct { unsigned index; unsigned pad_; uint64_t value; } root;
+        struct { unsigned index, dst, n, data; } rconst;   /* 0.1.749 Phase F */
         struct { void *srv, *smp; } heaps;   /* 0.1.728 Phase D */
         struct { unsigned vcount, icount, vstart, istart; } draw;
         struct { unsigned icount, inst, start; int base; unsigned istart; } drawi;
@@ -239,7 +245,7 @@ struct mad_x64l_list {
     unsigned nrings, ring_used;
     void *ring_q;
     uint64_t ring_batch;
-    void *cdata;
+    uint32_t *cdata;
     unsigned ncdata, cdcap;
 };
 struct mad_x64l_heap {
@@ -319,7 +325,10 @@ MAD_X64L_CHECK(offsetof(struct mad_x64l_list, inflight) == MAD_X64L_LIST_INFLIGH
 MAD_X64L_CHECK(offsetof(struct mad_x64l_list, has_lazy_pso) == MAD_X64L_LIST_LAZY_PSO_OFF);
 MAD_X64L_CHECK(offsetof(struct mad_x64l_list, nrings) == MAD_X64L_LIST_NRINGS_OFF);
 MAD_X64L_CHECK(offsetof(struct mad_x64l_list, ring_used) == MAD_X64L_LIST_RING_USED_OFF);
+MAD_X64L_CHECK(offsetof(struct mad_x64l_cmd, u.rconst.data) == MAD_X64L_CMD_U_OFF + 12);
+MAD_X64L_CHECK(offsetof(struct mad_x64l_list, cdata) == MAD_X64L_LIST_CDATA_OFF);
 MAD_X64L_CHECK(offsetof(struct mad_x64l_list, ncdata) == MAD_X64L_LIST_NCDATA_OFF);
+MAD_X64L_CHECK(offsetof(struct mad_x64l_list, cdcap) == MAD_X64L_LIST_CDCAP_OFF);
 MAD_X64L_CHECK(offsetof(struct mad_x64l_alloc, recording) == MAD_X64L_ALLOC_RECORDING_OFF);
 MAD_X64L_CHECK(offsetof(struct mad_x64l_alloc, generation) == MAD_X64L_ALLOC_GEN_OFF);
 MAD_X64L_CHECK(offsetof(struct mad_x64l_fence, value) == MAD_X64L_FENCE_VALUE_OFF);
@@ -401,6 +410,17 @@ void STDMETHODCALLTYPE mad_x64l_list_DiscardResource(ID3D12GraphicsCommandList *
 ULONG STDMETHODCALLTYPE mad_x64l_res_Release(ID3D12Resource *This);
 ULONG STDMETHODCALLTYPE mad_x64l_pso_Release(ID3D12PipelineState *This);
 ULONG STDMETHODCALLTYPE mad_x64l_memheap_Release(ID3D12Heap *This);
+/* 0.1.749 Phase F: root CBV/SRV/UAV & 32-bit root constant setters (10 leaves -> 52 total) */
+void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_x64l_list_SetComputeRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_x64l_list_SetComputeRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_x64l_list_SetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset);
+void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset);
+void STDMETHODCALLTYPE mad_x64l_list_SetComputeRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset);
+void STDMETHODCALLTYPE mad_x64l_list_SetComputeRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset);
 
 /* ---- the thirty-two ARM64EC fallbacks (madeira_d3d12.c) the leaves with a slow path jump to ----
  * External linkage, so each has an entry thunk and the word before its body that FEX reads
@@ -442,6 +462,17 @@ void STDMETHODCALLTYPE mad_ecfb_list_DiscardResource(ID3D12GraphicsCommandList *
 ULONG STDMETHODCALLTYPE mad_ecfb_res_Release(ID3D12Resource *This);
 ULONG STDMETHODCALLTYPE mad_ecfb_pso_Release(ID3D12PipelineState *This);
 ULONG STDMETHODCALLTYPE mad_ecfb_memheap_Release(ID3D12Heap *This);
+/* 0.1.749 Phase F */
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr);
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset);
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset);
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset);
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset);
 #endif
 
 #endif /* MADEIRA_X64_LEAF_H */

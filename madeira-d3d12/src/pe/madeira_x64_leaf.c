@@ -103,6 +103,27 @@ ULONG STDMETHODCALLTYPE mad_ecfb_pso_Release(ID3D12PipelineState *This)
     __asm__("#mad_ecfb_pso_Release");
 ULONG STDMETHODCALLTYPE mad_ecfb_memheap_Release(ID3D12Heap *This)
     __asm__("#mad_ecfb_memheap_Release");
+/* 0.1.749 Phase F */
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr)
+    __asm__("#mad_ecfb_list_SetGraphicsRootConstantBufferView");
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr)
+    __asm__("#mad_ecfb_list_SetGraphicsRootShaderResourceView");
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr)
+    __asm__("#mad_ecfb_list_SetGraphicsRootUnorderedAccessView");
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr)
+    __asm__("#mad_ecfb_list_SetComputeRootConstantBufferView");
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr)
+    __asm__("#mad_ecfb_list_SetComputeRootShaderResourceView");
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr)
+    __asm__("#mad_ecfb_list_SetComputeRootUnorderedAccessView");
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset)
+    __asm__("#mad_ecfb_list_SetGraphicsRoot32BitConstants");
+void STDMETHODCALLTYPE mad_ecfb_list_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset)
+    __asm__("#mad_ecfb_list_SetGraphicsRoot32BitConstant");
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset)
+    __asm__("#mad_ecfb_list_SetComputeRoot32BitConstants");
+void STDMETHODCALLTYPE mad_ecfb_list_SetComputeRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset)
+    __asm__("#mad_ecfb_list_SetComputeRoot32BitConstant");
 
 _Static_assert(sizeof(D3D12_RESOURCE_DESC) % 8 == 0, "D3D12_RESOURCE_DESC is copied in 8-byte words");
 _Static_assert(sizeof(D3D12_HEAP_DESC) % 8 == 0, "D3D12_HEAP_DESC is copied in 8-byte words");
@@ -746,4 +767,105 @@ MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_DiscardResource(ID3D12Graphic
     return;
 fallback:;
     MAD_X64L_TAIL return mad_ecfb_list_DiscardResource(This, res, region);
+}
+
+/* ---- 0.1.749 Phase F: root CBV/SRV/UAV & 32-bit constant setters (10 leaves) --------------- */
+MAD_X64L_INLINE int mad_x64l_push_no_used(struct mad_x64l_list *l, int kind, struct mad_x64l_cmd **c) {
+    *c = NULL;
+    if (!l || (l->x64_flags & (MAD_X64L_OK | MAD_X64L_LIST_NO_USED)) != (MAD_X64L_OK | MAD_X64L_LIST_NO_USED) || l->ncmds >= l->ccap) return 0;
+    if (l->closed) return 1;
+    *c = &l->cmds[l->ncmds++];
+    (*c)->kind = kind;
+    return 1;
+}
+MAD_X64L_INLINE int mad_x64l_push_rconst(struct mad_x64l_list *l, int kind, UINT index, UINT n, const void *data, UINT dst_offset) {
+    struct mad_x64l_cmd *c;
+    if (!n || !data || index >= MAD_X64L_ROOT_PARAM_MAX || dst_offset > 64 || n > 64 - dst_offset) return 1;
+    if (!l || !(l->x64_flags & MAD_X64L_OK)) return 0;
+    if (l->closed) return 1;
+    if (!l->cdata || l->ncdata > l->cdcap || n > l->cdcap - l->ncdata || l->ncmds >= l->ccap) return 0;
+    c = &l->cmds[l->ncmds++];
+    c->kind = kind;
+    mad_x64l_copy_words32(l->cdata + l->ncdata, (const unsigned *)data, n);
+    c->u.rconst.index = index;
+    c->u.rconst.dst = dst_offset;
+    c->u.rconst.n = n;
+    c->u.rconst.data = l->ncdata;
+    l->ncdata += n;
+    return 1;
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    struct mad_x64l_list *l = (struct mad_x64l_list *)This;
+    struct mad_x64l_cmd *c;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || !mad_x64l_push_no_used(l, MAD_X64L_MC_ROOT, &c)) { MAD_X64L_TAIL return mad_ecfb_list_SetGraphicsRootConstantBufferView(This, index, addr); }
+    if (c) { c->u.root.index = index; c->u.root.value = addr; }
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    struct mad_x64l_list *l = (struct mad_x64l_list *)This;
+    struct mad_x64l_cmd *c;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || !mad_x64l_push_no_used(l, MAD_X64L_MC_ROOT, &c)) { MAD_X64L_TAIL return mad_ecfb_list_SetGraphicsRootShaderResourceView(This, index, addr); }
+    if (c) { c->u.root.index = index; c->u.root.value = addr; }
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    struct mad_x64l_list *l = (struct mad_x64l_list *)This;
+    struct mad_x64l_cmd *c;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || !mad_x64l_push_no_used(l, MAD_X64L_MC_ROOT, &c)) { MAD_X64L_TAIL return mad_ecfb_list_SetGraphicsRootUnorderedAccessView(This, index, addr); }
+    if (c) { c->u.root.index = index; c->u.root.value = addr; }
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetComputeRootConstantBufferView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    struct mad_x64l_list *l = (struct mad_x64l_list *)This;
+    struct mad_x64l_cmd *c;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || !mad_x64l_push_no_used(l, MAD_X64L_MC_CROOT, &c)) { MAD_X64L_TAIL return mad_ecfb_list_SetComputeRootConstantBufferView(This, index, addr); }
+    if (c) { c->u.root.index = index; c->u.root.value = addr; }
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetComputeRootShaderResourceView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    struct mad_x64l_list *l = (struct mad_x64l_list *)This;
+    struct mad_x64l_cmd *c;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || !mad_x64l_push_no_used(l, MAD_X64L_MC_CROOT, &c)) { MAD_X64L_TAIL return mad_ecfb_list_SetComputeRootShaderResourceView(This, index, addr); }
+    if (c) { c->u.root.index = index; c->u.root.value = addr; }
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetComputeRootUnorderedAccessView(ID3D12GraphicsCommandList *This, UINT index, D3D12_GPU_VIRTUAL_ADDRESS addr) {
+    struct mad_x64l_list *l = (struct mad_x64l_list *)This;
+    struct mad_x64l_cmd *c;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || !mad_x64l_push_no_used(l, MAD_X64L_MC_CROOT, &c)) { MAD_X64L_TAIL return mad_ecfb_list_SetComputeRootUnorderedAccessView(This, index, addr); }
+    if (c) { c->u.root.index = index; c->u.root.value = addr; }
+}
+MAD_X64L_INLINE int mad_x64l_push_rconst1(struct mad_x64l_list *l, int kind, UINT index, UINT data, UINT dst_offset) {
+    struct mad_x64l_cmd *c;
+    unsigned nc;
+    if (index >= MAD_X64L_ROOT_PARAM_MAX || dst_offset >= 64) return 1;
+    if (!l || !(l->x64_flags & MAD_X64L_OK)) return 0;
+    if (l->closed) return 1;
+    nc = l->ncdata;
+    if (!l->cdata || nc >= l->cdcap || l->ncmds >= l->ccap) return 0;
+    l->ncdata = nc + 1;
+    l->cdata[nc] = data;
+    c = &l->cmds[l->ncmds++];
+    c->kind = kind;
+    c->u.rconst.index = index;
+    c->u.rconst.dst = dst_offset;
+    c->u.rconst.n = 1;
+    c->u.rconst.data = nc;
+    __asm__ __volatile__("nop");
+    return 1;
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset) {
+    if (!mad_x64l_push_rconst((struct mad_x64l_list *)This, MAD_X64L_MC_ROOT_CONST, index, n, data, dst_offset)) {
+        MAD_X64L_TAIL return mad_ecfb_list_SetGraphicsRoot32BitConstants(This, index, n, data, dst_offset);
+    }
+}
+MAD_X64L_LEAF __attribute__((aligned(32))) void STDMETHODCALLTYPE mad_x64l_list_SetGraphicsRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset) {
+    if (!mad_x64l_push_rconst1((struct mad_x64l_list *)This, MAD_X64L_MC_ROOT_CONST, index, data, dst_offset)) {
+        MAD_X64L_TAIL return mad_ecfb_list_SetGraphicsRoot32BitConstant(This, index, data, dst_offset);
+    }
+}
+MAD_X64L_LEAF void STDMETHODCALLTYPE mad_x64l_list_SetComputeRoot32BitConstants(ID3D12GraphicsCommandList *This, UINT index, UINT n, const void *data, UINT dst_offset) {
+    if (!mad_x64l_push_rconst((struct mad_x64l_list *)This, MAD_X64L_MC_CROOT_CONST, index, n, data, dst_offset)) {
+        MAD_X64L_TAIL return mad_ecfb_list_SetComputeRoot32BitConstants(This, index, n, data, dst_offset);
+    }
+}
+MAD_X64L_LEAF __attribute__((aligned(32))) void STDMETHODCALLTYPE mad_x64l_list_SetComputeRoot32BitConstant(ID3D12GraphicsCommandList *This, UINT index, UINT data, UINT dst_offset) {
+    if (!mad_x64l_push_rconst1((struct mad_x64l_list *)This, MAD_X64L_MC_CROOT_CONST, index, data, dst_offset)) {
+        MAD_X64L_TAIL return mad_ecfb_list_SetComputeRoot32BitConstant(This, index, data, dst_offset);
+    }
 }

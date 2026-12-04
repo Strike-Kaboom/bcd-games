@@ -47,7 +47,12 @@ FALLBACK = ['device_CopyDescriptorsSimple', 'device_CreateConstantBufferView',
             'list_SetDescriptorHeaps', 'list_OMSetRenderTargets', 'list_CopyBufferRegion', 'res_Map',
             # madeira-m5 0.1.729 Phase E: SRV, Sampler, ResourceBarrier, DiscardResource, Release
             'device_CreateShaderResourceView', 'device_CreateSampler', 'list_ResourceBarrier',
-            'list_DiscardResource', 'res_Release', 'pso_Release', 'memheap_Release']
+            'list_DiscardResource', 'res_Release', 'pso_Release', 'memheap_Release',
+            # madeira-m5 0.1.749 Phase F: root CBV/SRV/UAV & 32-bit root constant setters
+            'list_SetGraphicsRootConstantBufferView', 'list_SetGraphicsRootShaderResourceView', 'list_SetGraphicsRootUnorderedAccessView',
+            'list_SetComputeRootConstantBufferView', 'list_SetComputeRootShaderResourceView', 'list_SetComputeRootUnorderedAccessView',
+            'list_SetGraphicsRoot32BitConstants', 'list_SetGraphicsRoot32BitConstant',
+            'list_SetComputeRoot32BitConstants', 'list_SetComputeRoot32BitConstant']
 LEAVES = PURE + FALLBACK
 SECTION = '.x64leaf'
 PAGE = 0x1000
@@ -120,7 +125,8 @@ def host_checks():
                   'MAD_X64L_MC_ROOTSIG', 'MAD_X64L_MC_STENCIL_REF', 'MAD_X64L_MC_CROOTSIG', 'MAD_X64L_TOPO_FALLBACK',
                   'MAD_X64L_MC_IB', 'MAD_X64L_MC_VB', 'MAD_X64L_IB_U16', 'MAD_X64L_IB_U32',   # 0.1.723 Phase C
                   'MAD_X64L_MC_HEAPS', 'MAD_X64L_MC_RTS', 'MAD_X64L_MC_COPY_BB',   # 0.1.728 Phase D
-                  'MAD_X64L_MC_BARRIER', 'MAD_X64L_MC_DISCARD']   # 0.1.729 Phase E
+                  'MAD_X64L_MC_BARRIER', 'MAD_X64L_MC_DISCARD',   # 0.1.729 Phase E
+                  'MAD_X64L_MC_ROOT_CONST', 'MAD_X64L_MC_CROOT_CONST']   # 0.1.749 Phase F
     assert len(constants) >= 20, constants
     header_asserts = re.findall(r'^MAD_X64L_CHECK\((.*)\);', header, re.M)
     native_asserts = [m for m in re.findall(r'_Static_assert\(((?:[^;])*?)"x64-leaf:', native, re.S)]
@@ -135,7 +141,8 @@ def host_checks():
               'MC_CROOTSIG == MAD_X64L_MC_CROOTSIG', 'D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ == MAD_X64L_TOPO_FALLBACK',   # 0.1.718 Phase B
               'MC_IB == MAD_X64L_MC_IB', 'MC_VB == MAD_X64L_MC_VB', 'WMTIndexTypeUInt16 == MAD_X64L_IB_U16', 'WMTIndexTypeUInt32 == MAD_X64L_IB_U32',   # 0.1.723 Phase C
               'MC_HEAPS == MAD_X64L_MC_HEAPS', 'MC_RTS == MAD_X64L_MC_RTS', 'MC_COPY_BB == MAD_X64L_MC_COPY_BB',   # 0.1.728 Phase D
-              'MC_BARRIER == MAD_X64L_MC_BARRIER', 'MC_DISCARD == MAD_X64L_MC_DISCARD'):   # 0.1.729 Phase E
+              'MC_BARRIER == MAD_X64L_MC_BARRIER', 'MC_DISCARD == MAD_X64L_MC_DISCARD',   # 0.1.729 Phase E
+              'MC_ROOT_CONST == MAD_X64L_MC_ROOT_CONST', 'MC_CROOT_CONST == MAD_X64L_MC_CROOT_CONST'):   # 0.1.749 Phase F
         assert c in native, f'{c}: asserted in madeira_d3d12.c'
 
     # 4. madeira_d3d12.c: external fallbacks that call the static methods; the install behind the switch
