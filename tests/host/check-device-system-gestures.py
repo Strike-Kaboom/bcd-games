@@ -6,7 +6,7 @@
 
 gameplay.md sections 2.4 and 2.5 of the iOS 18 audit:
   - env.MADEIRA_PAD_SYSTEM_GESTURES = 1: a controller's Home and Create/Share (Options) buttons
-    go to the game at once (preferredSystemGestureState .alwaysReceive) for the session, iOS
+    go to the game at once (preferredSystemGestureState .disabled) for the session, iOS
     gets them back (.enabled) when it ends; without the switch no controller element is touched;
   - env.MADEIRA_DEFER_EDGES = 1: edge swipes reach the game first while the on-screen controls
     are shown (defersSystemGestures); without the switch the game views are returned as they
@@ -57,9 +57,9 @@ begin = function(src, "static func beginSession(enabled: Bool) {")
 check("the session takes the buttons only with the switch (and controllers on)",
       "let take = enabled && padButtonsOptIn" in begin and "guard take else { return }" in begin
       and begin.index("guard take else { return }") < begin.index("taken = true"))
-check("the buttons taken are Home and Options (XInput Guide and Back), to .alwaysReceive",
+check("the buttons taken are Home and Options (XInput Guide and Back), to .disabled",
       "[pad.buttonHome, pad.buttonOptions].compactMap { $0 }" in src
-      and "button.preferredSystemGestureState = .alwaysReceive" in function(src, "static func apply(_ controllers: [GCController]) {")
+      and "button.preferredSystemGestureState = .disabled" in function(src, "static func apply(_ controllers: [GCController]) {")
       and function(src, "static func apply(_ controllers: [GCController]) {").index("guard taken else { return }") > 0)
 end = function(src, "static func endSession() {")
 check("the end gives them back (.enabled), only when the session took them",

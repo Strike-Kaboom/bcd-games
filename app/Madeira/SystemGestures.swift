@@ -8,9 +8,8 @@
 //  docs/research/ios18-2026-10-18/gameplay.md sections 2.4 and 2.5):
 //
 //  - env.MADEIRA_PAD_SYSTEM_GESTURES = 1: a controller's Home button and its Create/Share
-//    (Options) button reach the game at once. iOS binds them to system gestures (the Games
-//    overlay, screenshots and recordings) and otherwise forwards them late, after it has ruled
-//    out a long press. For the session their preferredSystemGestureState is .alwaysReceive;
+//    (Options) button reach the game at once without triggering iOS's Broadcast/Stream sheet
+//    or screenshot holdback. For the session their preferredSystemGestureState is .disabled;
 //    the end of the session sets it back to .enabled.
 //  - env.MADEIRA_DEFER_EDGES = 1: while the on-screen controls are shown, a swipe from a screen
 //    edge goes to the game first, and only a second swipe opens Notification Center or Control
@@ -63,7 +62,7 @@ enum SystemGestures {
         guard taken else { return }
         for c in controllers {
             guard let pad = c.extendedGamepad else { continue }
-            for button in gestureButtons(pad) { button.preferredSystemGestureState = .alwaysReceive }
+            for button in gestureButtons(pad) { button.preferredSystemGestureState = .disabled }
         }
     }
 

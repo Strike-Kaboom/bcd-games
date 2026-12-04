@@ -18,7 +18,7 @@ def check(desc: str, ok: bool) -> None:
     print(f"PASS: {desc}")
 
 
-check("BUILD-NUMBER is >= 1003", BUILD_NUM >= 1003)
+check("BUILD-NUMBER is >= 1004", BUILD_NUM >= 1004)
 
 check(
     "pso-drawn-set = 2 prebuilds new plain PSOs on D3D12PsoAsync without redundant lzlib drop/restore",
