@@ -1960,8 +1960,8 @@ static void mad_pd_purge(const void *obj) {
 
 static ULONG mad_release(struct mad_obj *o) {
     LONG r = InterlockedDecrement(&o->refs);
-    if (r == 0) { mad_pd_purge(o);   /* ml1143 */
-        d3d12_log("[madeira-d3d12] destroyed %s\n", o->name);
+    if (r == 0) { static unsigned said; mad_pd_purge(o);   /* ml1143 */
+        if (!g_quiet_log || said++ < 8) d3d12_log("[madeira-d3d12] destroyed %s\n", o->name);
         free(o);
     }
     return (ULONG)r;
@@ -2076,7 +2076,7 @@ static ULONG STDMETHODCALLTYPE fence_AddRef(ID3D12Fence *This) { return mad_addr
 static ULONG STDMETHODCALLTYPE fence_Release(ID3D12Fence *This) {
     struct mad_fence *f = (struct mad_fence *)This;
     LONG r = InterlockedDecrement(&f->refs);
-    if (r == 0) { mad_pd_purge(This);   /* ml1143 */ DeleteCriticalSection(&f->lock); d3d12_log("[madeira-d3d12] destroyed %s\n", f->name); free(f); }
+    if (r == 0) { static unsigned said; mad_pd_purge(This);   /* ml1143 */ DeleteCriticalSection(&f->lock); if (!g_quiet_log || said++ < 8) d3d12_log("[madeira-d3d12] destroyed %s\n", f->name); free(f); }
     return (ULONG)r;
 }
 /* ml1142: WHO SPINS ON GetCompletedValue. ph-empire07: 4.4 M calls/s from the
@@ -13643,9 +13643,9 @@ static void mad_exec_list(struct mad_queue *q, struct mad_list *l, obj_handle_t 
         if (e.draws) InterlockedExchangeAdd64(&g_perf_draws_total, (LONG64)e.draws);   /* madeira-m5 0.1.725: total draws for gameplay-gated power governor */
         InterlockedExchangeAdd(&acc_skipped, (LONG)e.skipped);
         if ((LONG)e.draws > acc_max_draws) acc_max_draws = (LONG)e.draws;
-        if ((n % 600) == 0) {
-            d3d12_log("[madeira-d3d12] ml1042 last 600 lists: %ld commands, %ld draws (%ld skipped), "
-                      "largest list %ld draws\n",
+        if ((n % (g_quiet_log ? 6000 : 600)) == 0) {
+            d3d12_log("[madeira-d3d12] ml1042 last %d lists: %ld commands, %ld draws (%ld skipped), "
+                      "largest list %ld draws\n", g_quiet_log ? 6000 : 600,
                       InterlockedExchange(&acc_cmds, 0), InterlockedExchange(&acc_draws, 0),
                       InterlockedExchange(&acc_skipped, 0), InterlockedExchange(&acc_max_draws, 0));
             d3d12_log("[madeira-d3d12] ml1070 render passes in those lists: %ld begun (%ld reused), ended by: targets %ld, clear %ld, "
@@ -13654,7 +13654,7 @@ static void mad_exec_list(struct mad_queue *q, struct mad_list *l, obj_handle_t 
                       InterlockedExchange(&g_pass_end_clear, 0), InterlockedExchange(&g_pass_end_dispatch, 0), InterlockedExchange(&g_pass_end_blit, 0),
                       InterlockedExchange(&g_pass_end_list, 0), InterlockedExchange(&g_pass_end_attachless, 0), InterlockedExchange(&g_pass_clear_only, 0),
                       (long long)(InterlockedExchange64(&g_pass_attach_bytes, 0) >> 20));
-            if ((n % 3000) == 0) mad_skip_report();   /* ml1049 */
+            if ((n % (g_quiet_log ? 12000 : 3000)) == 0) mad_skip_report();   /* ml1049 */
         }
     }
     /* ml1150: the memory census on a clock, not a list count. A title that dies
@@ -20266,7 +20266,7 @@ static HRESULT STDMETHODCALLTYPE device_CreatePlacedResource(ID3D12Device *This,
     }
     if (SUCCEEDED(hr) && *out) {   /* madeira-bcd: every placement, so a capture's alias report can be followed back */
         static LONG psaid; const struct mad_resource *pr = (const struct mad_resource *)*out; char t[80];
-        if (InterlockedIncrement(&psaid) <= 6000) {
+        if (InterlockedIncrement(&psaid) <= (g_quiet_log ? 16 : 6000)) {
             mad_res_short(pr, t, sizeof t);
             d3d12_log("[placed] %s in heap%u (%llu KB, flags %#x) at +%llu, Metal size %llu%s\n", t, h->serial,
                       (unsigned long long)(h->desc.SizeInBytes >> 10), (unsigned)h->desc.Flags, (unsigned long long)offset,
