@@ -1760,7 +1760,8 @@ static void winios_ensure_compositor(void) {
      * an app-side timer — keeps firing even when all wine threads are
      * stuck (unlike the tree dump, which rides wine's event drain). */
     static dispatch_source_t stack_timer;
-    if (!stack_timer) {
+    const char *lean_diag = getenv("MADEIRA_LEAN_DIAG");
+    if (!stack_timer && !(lean_diag && atoi(lean_diag) > 0)) {
         stack_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_timer(stack_timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),

@@ -1831,6 +1831,7 @@ struct mad_device;
 static void mad_mheap_reclaim(struct mad_device *d, int all);   /* ml1148 */
 static void mad_uret_push(struct mad_device *d, obj_handle_t obj, obj_handle_t heap, void *mem, UINT8 unres);
 static void mad_uret_reclaim(struct mad_device *d, int all);
+static void mad_mhpool_purge_device(struct mad_device *d);   /* madeira-m5 0.1.1005 mheap-pool */
 struct mad_rootsig;
 static UINT mad_root_layout(const struct mad_rootsig *rs, UINT offsets[MAD_ROOT_PARAM_MAX]);
 static int mad_tiled_on(void);   /* d3d12-tiled-resources (opt-in), see TILED RESOURCES */
@@ -16310,6 +16311,7 @@ static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {
             for (k = 0; k < d->ntheaps; k++) { if (d->theaps[k].heap) NSObject_release(d->theaps[k].heap); free(d->theaps[k].fl); }
             mad_mheap_reclaim(d, 1); free(d->mhret);   /* ml1148 */
             mad_uret_reclaim(d, 1); free(d->uret);     /* madeira-m5 0.1.730 cb-unretained */
+            mad_mhpool_purge_device(d);                /* madeira-m5 0.1.1005 mheap-pool */
             for (k = 0; k < d->nfillpat; k++) if (d->fillpat[k].buf) NSObject_release(d->fillpat[k].buf);   /* ml1151 */
             if (d->k_ring) NSObject_release(d->k_ring);          /* madeira-bcd: helper kernels */
             if (d->k_tind_pso) NSObject_release(d->k_tind_pso);
@@ -16794,6 +16796,90 @@ static void mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
  * that releases hundreds of textures a frame (now on this list, mad_release_after_gpu) would have outgrown the once-a-frame reclaim.
  * Textures go first, then heaps and buffer storage, against one reading of the GPU's progress: a placed texture is queued no later
  * than its heap, so it is still released before the heap, as when it was released at once. */
+/* madeira-m5 0.1.1005 mheap-pool (bcd.cfg mheap-pool, default 1; 0 = off): recycle up to 4 retired 32-256 MB Metal placement heaps
+ * (at most 512 MB per device, kept resident in the device's residency set) for streamed texture-only (DENY_BUFFERS | DENY_RT_DS_TEXTURES,
+ * 0x44) and CREATE_NOT_ZEROED (0x1000) heaps so open-world area-boundary chunk streaming avoids repeated 128-256 MB kernel page-table
+ * allocations and MTLResidencySet rebuilds. Drained on device_Release before gpu_event teardown. */
+#define MAD_MHPOOL_SLOTS 8u
+#define MAD_MHPOOL_PEND  32u
+#define MAD_MHPOOL_MIN_B (32ull << 20)
+#define MAD_MHPOOL_MAX_B (256ull << 20)
+#define MAD_MHPOOL_CAP_B (512ull << 20)
+static int g_mhpool_on = -1;
+static SRWLOCK g_mhpool_lock = SRWLOCK_INIT;
+static struct { struct mad_device *dev; obj_handle_t heap; UINT64 msize; } g_mhpool[MAD_MHPOOL_SLOTS], g_mhpool_pend[MAD_MHPOOL_PEND];
+static volatile LONG g_mhpool_hits, g_mhpool_kept;
+static int mad_mhpool_enabled(void) {
+    if (g_mhpool_on < 0) {
+        g_mhpool_on = mad_cfg_int_pe("mheap-pool", 1) > 0 ? 1 : 0;
+        if (g_mhpool_on) d3d12_log("[madeira-d3d12] 0.1.1005 mheap-pool = 1: up to 4 retired 32-256 MB streaming placement heaps (<= 512 MB) stay resident for area reuse\n");
+    }
+    return g_mhpool_on;
+}
+static void mad_mhpool_note_retire(struct mad_device *d, obj_handle_t heap, UINT64 msize) {
+    unsigned i;
+    if (!d || !heap || msize < MAD_MHPOOL_MIN_B || msize > MAD_MHPOOL_MAX_B || !mad_mhpool_enabled()) return;
+    AcquireSRWLockExclusive(&g_mhpool_lock);
+    for (i = 0; i < MAD_MHPOOL_PEND; i++) {
+        if (!g_mhpool_pend[i].heap) { g_mhpool_pend[i].dev = d; g_mhpool_pend[i].heap = heap; g_mhpool_pend[i].msize = msize; break; }
+    }
+    ReleaseSRWLockExclusive(&g_mhpool_lock);
+}
+static int mad_mhpool_try_keep(struct mad_device *d, obj_handle_t heap, int unres, int all) {
+    unsigned i, dev_n = 0, free_slot = MAD_MHPOOL_SLOTS;
+    UINT64 msize = 0, dev_bytes = 0;
+    int kept = 0;
+    if (!d || !heap) return 0;
+    AcquireSRWLockExclusive(&g_mhpool_lock);
+    for (i = 0; i < MAD_MHPOOL_PEND; i++) {
+        if (g_mhpool_pend[i].dev == d && g_mhpool_pend[i].heap == heap) {
+            msize = g_mhpool_pend[i].msize;
+            g_mhpool_pend[i].dev = NULL; g_mhpool_pend[i].heap = 0; g_mhpool_pend[i].msize = 0;
+            break;
+        }
+    }
+    if (msize && !all && unres && g_mhpool_on > 0) {
+        for (i = 0; i < MAD_MHPOOL_SLOTS; i++) {
+            if (!g_mhpool[i].heap) { if (free_slot == MAD_MHPOOL_SLOTS) free_slot = i; }
+            else if (g_mhpool[i].dev == d) { dev_n++; dev_bytes += g_mhpool[i].msize; }
+        }
+        if (free_slot < MAD_MHPOOL_SLOTS && dev_n < 4 && dev_bytes + msize <= MAD_MHPOOL_CAP_B) {
+            g_mhpool[free_slot].dev = d; g_mhpool[free_slot].heap = heap; g_mhpool[free_slot].msize = msize;
+            InterlockedIncrement(&g_mhpool_kept);
+            kept = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_mhpool_lock);
+    return kept;
+}
+static obj_handle_t mad_mhpool_take(struct mad_device *d, UINT64 want) {
+    unsigned i;
+    obj_handle_t got = 0;
+    if (!d || want < MAD_MHPOOL_MIN_B || want > MAD_MHPOOL_MAX_B || !mad_mhpool_enabled()) return 0;
+    AcquireSRWLockExclusive(&g_mhpool_lock);
+    for (i = 0; i < MAD_MHPOOL_SLOTS; i++) {
+        if (g_mhpool[i].dev == d && g_mhpool[i].heap && g_mhpool[i].msize == want) {
+            got = g_mhpool[i].heap;
+            g_mhpool[i].dev = NULL; g_mhpool[i].heap = 0; g_mhpool[i].msize = 0;
+            InterlockedIncrement(&g_mhpool_hits);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_mhpool_lock);
+    return got;
+}
+static void mad_mhpool_purge_device(struct mad_device *d) {
+    obj_handle_t rel[MAD_MHPOOL_SLOTS];
+    unsigned i, n = 0;
+    if (!d) return;
+    AcquireSRWLockExclusive(&g_mhpool_lock);
+    for (i = 0; i < MAD_MHPOOL_PEND; i++)
+        if (g_mhpool_pend[i].dev == d) { g_mhpool_pend[i].dev = NULL; g_mhpool_pend[i].heap = 0; g_mhpool_pend[i].msize = 0; }
+    for (i = 0; i < MAD_MHPOOL_SLOTS; i++)
+        if (g_mhpool[i].dev == d && g_mhpool[i].heap) { rel[n++] = g_mhpool[i].heap; g_mhpool[i].dev = NULL; g_mhpool[i].heap = 0; g_mhpool[i].msize = 0; }
+    ReleaseSRWLockExclusive(&g_mhpool_lock);
+    for (i = 0; i < n; i++) { mad_unresident(d, rel[i]); NSObject_release(rel[i]); }
+}
 static void mad_mheap_reclaim(struct mad_device *d, int all) {
     UINT64 done;
     int pass;
@@ -16814,7 +16900,7 @@ static void mad_mheap_reclaim(struct mad_device *d, int all) {
             LeaveCriticalSection(&d->heap_lock);
             for (i = 0; i < n; i++) {
                 if (!pass) { NSObject_release(got[i]); continue; }   /* build 666: a texture (or a view of one) the GPU is done with */
-                if (got[i]) { mad_unresident(d, got[i]); NSObject_release(got[i]); }
+                if (got[i] && !mad_mhpool_try_keep(d, got[i], 1, all)) { mad_unresident(d, got[i]); NSObject_release(got[i]); }
                 if (mem[i]) VirtualFree(mem[i], 0, MEM_RELEASE);   /* ml1154: a file-backed CPU-visible buffer's storage */
             }
             if (n < 64) break;
@@ -16902,7 +16988,7 @@ static void mad_uret_reclaim(struct mad_device *d, int all) {
                     NSObject_release(got[i]);
                     continue;
                 }
-                if (got[i]) { if (unres[i]) mad_unresident(d, got[i]); NSObject_release(got[i]); }
+                if (got[i] && !mad_mhpool_try_keep(d, got[i], unres[i], all)) { if (unres[i]) mad_unresident(d, got[i]); NSObject_release(got[i]); }
                 if (mem[i]) VirtualFree(mem[i], 0, MEM_RELEASE);
             }
             if (n < 64) break;
@@ -20146,6 +20232,8 @@ static ULONG STDMETHODCALLTYPE memheap_Release(ID3D12Heap *This) {
         if (h->mtl) {   /* ml1145: every placed resource held a reference, so none is left; ml1148: but the GPU may still hold them */
             struct mad_device *hd = h->device; int queued = 0;
             InterlockedExchangeAdd64(&g_mheap_bytes, -(LONG64)h->msize);   /* madeira-bcd metal-gap: queued frees are counted apart (msize: the Metal heap's size) */
+            if (!h->mpad && ((h->desc.Flags & 0x1000) || (h->desc.Flags & 0x44) == 0x44))
+                mad_mhpool_note_retire(hd, h->mtl, h->msize);   /* madeira-m5 0.1.1005 mheap-pool */
             if (g_cb_unretained > 0 && hd) {
                 mad_uret_push(hd, 0, h->mtl, NULL, 1);
                 mad_uret_reclaim(hd, 0);
@@ -20216,8 +20304,13 @@ static HRESULT STDMETHODCALLTYPE device_CreateHeap(ID3D12Device *This, const D3D
             (backing != 2 || (desc->Flags & D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES))) {
             /* madeira-bcd d3d12-heap-va-align (off: va_align 0, want == SizeInBytes, mpad stays 0) */
             UINT64 va_align = mad_heap_va_align_for(mad_heap_va_align_mode(), desc->Alignment), want = desc->SizeInBytes + va_align;
+            int from_pool = 0;
             h->msize = want;
-            h->mtl = MTLDevice_newPlacementHeap(hd->mtl_device, want, WMTResourceStorageModePrivate);
+            if (!va_align && ((desc->Flags & 0x1000) || (desc->Flags & 0x44) == 0x44)) {
+                h->mtl = mad_mhpool_take(hd, want);
+                if (h->mtl) from_pool = 1;
+            }
+            if (!h->mtl) h->mtl = MTLDevice_newPlacementHeap(hd->mtl_device, want, WMTResourceStorageModePrivate);
             if (h->mtl && va_align) {   /* where the heap really starts: a 16 KB buffer at offset 0 of the still empty heap */
                 struct WMTBufferInfo pi; obj_handle_t pb; static unsigned said_va;
                 memset(&pi, 0, sizeof pi); pi.length = 16384; pi.options = WMTResourceStorageModePrivate;
@@ -20231,7 +20324,7 @@ static HRESULT STDMETHODCALLTYPE device_CreateHeap(ID3D12Device *This, const D3D
                                   (unsigned long long)va_align, (unsigned long long)h->mpad);
                 }
             }
-            if (h->mtl) { mad_resident(hd, h->mtl); InterlockedExchangeAdd64(&g_mheap_bytes, (LONG64)want); }   /* madeira-bcd metal-gap */
+            if (h->mtl) { if (!from_pool) mad_resident(hd, h->mtl); InterlockedExchangeAdd64(&g_mheap_bytes, (LONG64)want); }   /* madeira-bcd metal-gap */
             if (said_b++ < 32) d3d12_log("[madeira-d3d12] ml1145 heap %llu KB flags %#x %s\n", (unsigned long long)(desc->SizeInBytes >> 10),
                                          (unsigned)desc->Flags, h->mtl ? "backed by a Metal placement heap" : "COULD NOT be backed; its resources stand alone");
         }

@@ -173,6 +173,18 @@ NEW_FLOW_DISPATCH = (
     "          threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];\n"
 )
 
+A_PFX_CLASS = "static Class g_pfx_class;   /* set when the first stand-in is made: before that nothing can be one */\n"
+NEW_PFX_CLASS = A_PFX_CLASS + "static int madeira_pfx_async_enabled(void);   /* madeira-bcd: m5-turbo */\n"
+
+A_PFX_NEED = (
+    "  int fgl_gen = !have_prev || madeira_fgl_may_generate((CAMetalLayer *)drawable.layer,\n"
+    "                                                      madeira_pfx_proxy((id)drawable) ? 2 : 3, now);   /* madeira-bcd: present-fx: the game's own drawable is taken later */\n"
+)
+NEW_PFX_NEED = (
+    "  int fgl_gen = !have_prev || madeira_fgl_may_generate((CAMetalLayer *)drawable.layer,\n"
+    "                                                      madeira_pfx_proxy((id)drawable) ? (madeira_pfx_async_enabled() ? 1 : 2) : 3, now);   /* madeira-bcd: m5-turbo: async present queue never stalls D3D12SubmitDirect */\n"
+)
+
 A_PFX_PICS = "#define MADEIRA_PFX_PICTURES 3\n"
 NEW_PFX_PICS = "#define MADEIRA_PFX_PICTURES 4   /* madeira-bcd: m5-turbo extra ring slot for async present-fx */\n"
 
@@ -370,6 +382,8 @@ def main():
         pairs.append(("g_fg_msl", A_FG_MSL, NEW_FG_MSL))
         pairs.append(("fg_flow dispatch", A_FLOW_DISPATCH, NEW_FLOW_DISPATCH))
     if "madeira-bcd: present-fx" in s:
+        pairs.append(("g_pfx_class forward decl", A_PFX_CLASS, NEW_PFX_CLASS))
+        pairs.append(("fgl_gen async need", A_PFX_NEED, NEW_PFX_NEED))
         pairs.append(("MADEIRA_PFX_PICTURES", A_PFX_PICS, NEW_PFX_PICS))
         if A_PFX_AFTER_VTI in s:
             pairs.append(("madeira_pfx_after_commit", A_PFX_AFTER_VTI, make_new_pfx_after(True)))

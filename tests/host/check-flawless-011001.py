@@ -18,7 +18,7 @@ def check(desc: str, ok: bool) -> None:
     print(f"PASS: {desc}")
 
 
-check("BUILD-NUMBER is >= 1004", BUILD_NUM >= 1004)
+check("BUILD-NUMBER is >= 1005", BUILD_NUM >= 1005)
 
 check(
     "pso-drawn-set = 2 prebuilds new plain PSOs on D3D12PsoAsync without redundant lzlib drop/restore",
@@ -80,6 +80,18 @@ check(
     and "mad_x64l_push_rconst" in LEAF_C
     and "UINT vm = e->pso->vb_mask, smiss = 0;" in PE
     and "i = (unsigned)__builtin_ctz(vm); vm &= vm - 1;" in PE,
+)
+
+WINIOS_M = (ROOT / "app/Madeira/Winios/Winios.m").read_text(encoding="utf-8")
+M5_TURBO = (ROOT / "tools/patch-winemetal-m5-turbo.py").read_text(encoding="utf-8")
+
+check(
+    "0.1.1005 mheap-pool resident streaming placement-heap recycling + lean stack_timer + async framegen need=1",
+    'mad_cfg_int_pe("mheap-pool", 1)' in PE
+    and "mad_mhpool_take(hd, want)" in PE
+    and "mad_mhpool_purge_device(d);" in PE
+    and 'getenv("MADEIRA_LEAN_DIAG")' in WINIOS_M
+    and "madeira_pfx_async_enabled() ? 1 : 2" in M5_TURBO,
 )
 
 print("OK check-flawless-011001")
