@@ -29320,7 +29320,7 @@ static int mad_fps_cap_precise(struct mad_swapchain *s, LONG64 now) {
     {
         LONG64 t0 = (LONG64)mad_tick();
         lead = g_xp.qpf * 1500 / 1000000;          /* 1.5 ms kernel-timer coalescing guard */
-        coarse_thresh = g_xp.qpf * 250 / 1000000;  /* 0.25 ms SwitchToThread -> YieldProcessor handoff */
+        coarse_thresh = g_xp.qpf * 250 / 1000000;  /* 0.25 ms Sleep(0) -> YieldProcessor handoff */
         if (wait > lead) {
             LONG64 sleep_ticks = wait - lead;
             if (delay) {
@@ -29335,7 +29335,7 @@ static int mad_fps_cap_precise(struct mad_swapchain *s, LONG64 now) {
         for (;;) {
             LONG64 cur = (LONG64)mad_tick();
             if (cur >= deadline) break;
-            if (deadline - cur > coarse_thresh) SwitchToThread();
+            if (deadline - cur > coarse_thresh) Sleep(0);
             else YieldProcessor();
         }
         InterlockedExchangeAdd64(&g_xp.t_cap, (LONG64)mad_tick() - t0);
