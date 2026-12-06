@@ -18,7 +18,7 @@ def check(desc: str, ok: bool) -> None:
     print(f"PASS: {desc}")
 
 
-check("BUILD-NUMBER is >= 1005", BUILD_NUM >= 1005)
+check("BUILD-NUMBER is >= 1006", BUILD_NUM >= 1006)
 
 check(
     "pso-drawn-set = 2 prebuilds new plain PSOs on D3D12PsoAsync without redundant lzlib drop/restore",
@@ -84,12 +84,18 @@ check(
 
 WINIOS_M = (ROOT / "app/Madeira/Winios/Winios.m").read_text(encoding="utf-8")
 M5_TURBO = (ROOT / "tools/patch-winemetal-m5-turbo.py").read_text(encoding="utf-8")
+SERVER_IOS = (ROOT / "build/ntdll-unix/server_ios.c").read_text(encoding="utf-8")
 
 check(
-    "0.1.1005 mheap-pool resident streaming placement-heap recycling + lean stack_timer + async framegen need=1",
+    "0.1.1005/0.1.1006 mheap-pool 768 MB teleport/area reuse + Frame-1 fps-cap seed + bg-qos background class + lean stack_timer + async framegen need=1",
     'mad_cfg_int_pe("mheap-pool", 1)' in PE
+    and 'mad_cfg_int_pe("mheap-pool-mb", 768)' in PE
     and "mad_mhpool_take(hd, want)" in PE
     and "mad_mhpool_purge_device(d);" in PE
+    and 'long long fc = mad_cfg_int_pe("fps-cap", 0);' in PE
+    and 'GetEnvironmentVariableA("MADEIRA_FPS_CAP", fv, sizeof fv)' in PE
+    and 'getenv( "MADEIRA_BG_QOS_CLASS" )' in SERVER_IOS
+    and "want ? ios_bg_qos_target : QOS_CLASS_USER_INTERACTIVE" in SERVER_IOS
     and 'getenv("MADEIRA_LEAN_DIAG")' in WINIOS_M
     and "madeira_pfx_async_enabled() ? 1 : 2" in M5_TURBO,
 )

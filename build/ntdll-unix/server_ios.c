@@ -2260,6 +2260,7 @@ static uint64_t ios_bg_now_ns( void )
 static char ios_bg_qos_names[512];   /* lower-case, ';'-separated */
 static pthread_key_t ios_bg_qos_key;     /* per thread: 0 unknown, 1 not listed, 3 listed, 7 listed and demoted */
 static int ios_bg_qos_key_ok;
+static int ios_bg_qos_target = QOS_CLASS_UTILITY;   /* 0.1.1006: MADEIRA_BG_QOS_CLASS=background -> 0x09 (QOS_CLASS_BACKGROUND) */
 static pthread_once_t ios_bg_qos_once = PTHREAD_ONCE_INIT;
 static void ios_bg_qos_init( void );
 
@@ -2297,8 +2298,10 @@ static void ios_bg_qos_init( void )
     {
         /* seconds the game must present before the listed processes are demoted (default 60) */
         const char *d = getenv( "MADEIRA_BG_QOS_DELAY_S" );
+        const char *qc = getenv( "MADEIRA_BG_QOS_CLASS" );
         unsigned long s = d && *d ? strtoul( d, NULL, 10 ) : 60;
         ios_bg_qos_delay_ns = (uint64_t)(s > 86400 ? 86400 : s) * 1000000000ull;
+        ios_bg_qos_target = (qc && (!strcmp( qc, "background" ) || !strcmp( qc, "9" ))) ? 0x09 : QOS_CLASS_UTILITY;
     }
     /* a TSD slot, not __thread: its first use allocates nothing */
     ios_bg_qos_key_ok = ios_bg_qos_names[0] && !pthread_key_create( &ios_bg_qos_key, NULL );
@@ -2361,7 +2364,7 @@ static inline void ios_bg_qos_check( void )
                HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ) != __atomic_load_n( &ios_bg_game_pid, __ATOMIC_RELAXED );
     }
     if (want == (st == 7)) return;
-    if (pthread_set_qos_class_self_np( want ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0 ))
+    if (pthread_set_qos_class_self_np( want ? ios_bg_qos_target : QOS_CLASS_USER_INTERACTIVE, 0 ))
     {
         pthread_setspecific( ios_bg_qos_key, (void *)(uintptr_t)1 );   /* refused (fixed priority): leave it */
         return;

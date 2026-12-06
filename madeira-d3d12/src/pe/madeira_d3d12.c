@@ -812,6 +812,7 @@ static struct mad_xp {
     LONG64 t_cap, n_cap;
 } g_xp;
 static UINT64 mad_tick_freq(void);   /* madeira-m5 0.1.718: g_xp.qpf is the generic timer's frequency (defined with mad_tick below) */
+static long long mad_cfg_int_pe(const char *key, long long dflt);
 static void mad_xp_role(char role) {   /* tell the probe which thread this is (unix side records its thread id) */
     static DWORD seen[32]; static LONG nseen;
     DWORD me = GetCurrentThreadId(), key = me ^ ((DWORD)(unsigned char)role << 24); LONG i, n = nseen;
@@ -819,6 +820,18 @@ static void mad_xp_role(char role) {   /* tell the probe which thread this is (u
     for (i = 0; i < n && i < 32; i++) if (seen[i] == key) return;
     if (n < 32) { seen[n] = key; InterlockedIncrement(&nseen); }
     if (!g_xp.magic) {
+        long long fc = mad_cfg_int_pe("fps-cap", 0);
+        if (fc <= 0) {
+            char fv[16];
+            DWORD fn = GetEnvironmentVariableA("MADEIRA_FPS_CAP", fv, sizeof fv);
+            if (fn > 0 && fn < sizeof fv) {
+                unsigned k;
+                fc = 0;
+                for (k = 0; fv[k] >= '0' && fv[k] <= '9' && fc < 10000; k++) fc = fc * 10 + (fv[k] - '0');
+                if (fv[k] != '\0') fc = 0;
+            }
+        }
+        if (fc >= 10 && fc <= 240 && !g_xp.fps_cap) g_xp.fps_cap = (LONG64)fc;   /* madeira-m5 0.1.1006: pace from Frame #1 */
         g_xp.qpf = (LONG64)mad_tick_freq(); g_xp.magic = 0x3130305058444d4dLL;   /* madeira-m5 0.1.718: every t_* field is in mad_tick units now (one divisor on the unix side) */
         memset(&a, 0, sizeof a); a.op = 5; a.ptr = (UINT64)(ULONG_PTR)&g_xp; a.len = sizeof g_xp; MadeiraCtl(&a);
     }
@@ -16796,23 +16809,28 @@ static void mad_hp_free_locked(struct mad_texheap *h, UINT64 off, UINT64 size) {
  * that releases hundreds of textures a frame (now on this list, mad_release_after_gpu) would have outgrown the once-a-frame reclaim.
  * Textures go first, then heaps and buffer storage, against one reading of the GPU's progress: a placed texture is queued no later
  * than its heap, so it is still released before the heap, as when it was released at once. */
-/* madeira-m5 0.1.1005 mheap-pool (bcd.cfg mheap-pool, default 1; 0 = off): recycle up to 4 retired 32-256 MB Metal placement heaps
- * (at most 512 MB per device, kept resident in the device's residency set) for streamed texture-only (DENY_BUFFERS | DENY_RT_DS_TEXTURES,
- * 0x44) and CREATE_NOT_ZEROED (0x1000) heaps so open-world area-boundary chunk streaming avoids repeated 128-256 MB kernel page-table
- * allocations and MTLResidencySet rebuilds. Drained on device_Release before gpu_event teardown. */
-#define MAD_MHPOOL_SLOTS 8u
+/* madeira-m5 0.1.1005/0.1.1006 mheap-pool (bcd.cfg mheap-pool, default 1; 0 = off; mheap-pool-mb, default 768):
+ * recycle up to 8 retired 16-256 MB Metal placement heaps (at most mheap-pool-mb MB per device, kept resident in the
+ * device's residency set) for streamed texture-only (DENY_BUFFERS | DENY_RT_DS_TEXTURES, 0x44) and CREATE_NOT_ZEROED
+ * (0x1000) heaps so open-world area-boundary chunk streaming and Grace teleports avoid repeated 128-256 MB kernel
+ * page-table allocations and MTLResidencySet rebuilds. Drained on device_Release before gpu_event teardown. */
+#define MAD_MHPOOL_SLOTS 12u
 #define MAD_MHPOOL_PEND  32u
-#define MAD_MHPOOL_MIN_B (32ull << 20)
+#define MAD_MHPOOL_MIN_B (16ull << 20)
 #define MAD_MHPOOL_MAX_B (256ull << 20)
-#define MAD_MHPOOL_CAP_B (512ull << 20)
 static int g_mhpool_on = -1;
+static UINT64 g_mhpool_cap_b = (768ull << 20);
 static SRWLOCK g_mhpool_lock = SRWLOCK_INIT;
 static struct { struct mad_device *dev; obj_handle_t heap; UINT64 msize; } g_mhpool[MAD_MHPOOL_SLOTS], g_mhpool_pend[MAD_MHPOOL_PEND];
 static volatile LONG g_mhpool_hits, g_mhpool_kept;
 static int mad_mhpool_enabled(void) {
     if (g_mhpool_on < 0) {
+        long long mb = mad_cfg_int_pe("mheap-pool-mb", 768);
+        if (mb < 64) mb = 64;
+        if (mb > 2048) mb = 2048;
+        g_mhpool_cap_b = (UINT64)mb << 20;
         g_mhpool_on = mad_cfg_int_pe("mheap-pool", 1) > 0 ? 1 : 0;
-        if (g_mhpool_on) d3d12_log("[madeira-d3d12] 0.1.1005 mheap-pool = 1: up to 4 retired 32-256 MB streaming placement heaps (<= 512 MB) stay resident for area reuse\n");
+        if (g_mhpool_on) d3d12_log("[madeira-d3d12] 0.1.1006 mheap-pool = 1: up to 8 retired 16-256 MB streaming placement heaps (<= %lld MB) stay resident for area/teleport reuse\n", mb);
     }
     return g_mhpool_on;
 }
@@ -16843,7 +16861,7 @@ static int mad_mhpool_try_keep(struct mad_device *d, obj_handle_t heap, int unre
             if (!g_mhpool[i].heap) { if (free_slot == MAD_MHPOOL_SLOTS) free_slot = i; }
             else if (g_mhpool[i].dev == d) { dev_n++; dev_bytes += g_mhpool[i].msize; }
         }
-        if (free_slot < MAD_MHPOOL_SLOTS && dev_n < 4 && dev_bytes + msize <= MAD_MHPOOL_CAP_B) {
+        if (free_slot < MAD_MHPOOL_SLOTS && dev_n < 8 && dev_bytes + msize <= g_mhpool_cap_b) {
             g_mhpool[free_slot].dev = d; g_mhpool[free_slot].heap = heap; g_mhpool[free_slot].msize = msize;
             InterlockedIncrement(&g_mhpool_kept);
             kept = 1;
