@@ -29290,6 +29290,59 @@ static void mad_vt_present(struct mad_device *d, UINT64 presents) {
  * period at a time and is re-based when the game fell more than a period
  * behind: a slow frame is not paid for twice and a stall banks no credit. The
  * wait is NtDelayExecution (a timed kernel wait, 100 ns units), never a spin. */
+/* 0.1.1007 fps-cap-precise (default 0): on iOS, NtDelayExecution(FALSE, rel) sleeps via POSIX select(),
+ * which XNU coalesces by ~1-2 ms. When fps-cap-precise = 1, sleep via NtDelayExecution up to 1.5 ms before
+ * the deadline, then yield politely to wake right on the exact frame boundary without oversleep jitter. */
+static int g_fps_cap_precise = -1;
+static int mad_fps_cap_precise(struct mad_swapchain *s, LONG64 now) {
+    typedef LONG (WINAPI *delay_fn)(BOOLEAN, const LARGE_INTEGER *);
+    static delay_fn delay;
+    static LONG looked;
+    LONG64 cap = g_xp.fps_cap, period, deadline, wait, lead, coarse_thresh;
+    if (g_fps_cap_precise < 0) {
+        g_fps_cap_precise = mad_cfg_int_pe("fps-cap-precise", 0) > 0 ? 1 : 0;
+        if (g_fps_cap_precise)
+            d3d12_log("[madeira-d3d12] 0.1.1007 fps-cap-precise = 1: sub-millisecond frame-cap wakeup active\n");
+    }
+    if (!g_fps_cap_precise) return 0;
+    if (cap < 10 || cap > 240 || g_xp.qpf <= 0) { s->cap_next = 0; return 1; }
+    period = g_xp.qpf / cap;
+    if (!s->cap_next || now > s->cap_next + period) { s->cap_next = now + period; return 1; }
+    deadline = s->cap_next;
+    wait = deadline - now;
+    s->cap_next = deadline + period;
+    if (wait <= 0) return 1;
+    if (!looked) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        if (nt) delay = (delay_fn)(void *)GetProcAddress(nt, "NtDelayExecution");
+        looked = 1;
+    }
+    {
+        LONG64 t0 = (LONG64)mad_tick();
+        lead = g_xp.qpf * 1500 / 1000000;          /* 1.5 ms kernel-timer coalescing guard */
+        coarse_thresh = g_xp.qpf * 250 / 1000000;  /* 0.25 ms SwitchToThread -> YieldProcessor handoff */
+        if (wait > lead) {
+            LONG64 sleep_ticks = wait - lead;
+            if (delay) {
+                LARGE_INTEGER rel;
+                rel.QuadPart = -(LONGLONG)(sleep_ticks * 10000000 / g_xp.qpf);
+                if (rel.QuadPart < 0) delay(FALSE, &rel);
+            } else {
+                DWORD ms = (DWORD)(sleep_ticks * 1000 / g_xp.qpf);
+                if (ms > 0) Sleep(ms);
+            }
+        }
+        for (;;) {
+            LONG64 cur = (LONG64)mad_tick();
+            if (cur >= deadline) break;
+            if (deadline - cur > coarse_thresh) SwitchToThread();
+            else YieldProcessor();
+        }
+        InterlockedExchangeAdd64(&g_xp.t_cap, (LONG64)mad_tick() - t0);
+        InterlockedIncrement64(&g_xp.n_cap);
+    }
+    return 1;
+}
 static void mad_fps_cap_pace(struct mad_swapchain *s, LONG64 now) {
     typedef LONG (WINAPI *delay_fn)(BOOLEAN, const LARGE_INTEGER *);
     static delay_fn delay;
@@ -29325,6 +29378,7 @@ static HRESULT STDMETHODCALLTYPE swap_Present(IDXGISwapChain4 *T, UINT sync, UIN
     hr = swap_Present_pool(T, sync, flags);
     t1 = mad_tick();
     InterlockedExchangeAdd64(&g_perf_present_ticks, (LONG64)(t1 - t0));
+    if (g_xp.fps_cap && !(flags & DXGI_PRESENT_TEST) && mad_fps_cap_precise((struct mad_swapchain *)T, (LONG64)t1)) return hr;   /* 0.1.1007 fps-cap-precise */
     if (g_xp.fps_cap && !(flags & DXGI_PRESENT_TEST)) mad_fps_cap_pace((struct mad_swapchain *)T, (LONG64)t1);   /* madeira-bcd fps-gov */
     return hr;
 }
