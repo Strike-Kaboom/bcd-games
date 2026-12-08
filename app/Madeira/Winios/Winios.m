@@ -1226,7 +1226,7 @@ BOOL winios_pProcessEvents(DWORD mask) {
     /* Desktop debugging: dump the full window tree every ~5s. Runs on
      * this wine thread (valid TEB — the dump walks win32u internals). */
     static int desk = -1;
-    if (desk < 0) desk = ({ const char *d = getenv("MADEIRA_DESKTOP"); d && *d == '1'; });
+    if (desk < 0) desk = ({ const char *d = getenv("MADEIRA_DESKTOP"); const char *ld = getenv("MADEIRA_LEAN_DIAG"); (d && *d == '1') && !(ld && atoi(ld) > 0); });
     if (desk) {
         static double next_tree_dump;
         double now = CACurrentMediaTime();

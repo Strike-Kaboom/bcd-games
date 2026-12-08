@@ -20250,9 +20250,9 @@ static ULONG STDMETHODCALLTYPE memheap_Release(ID3D12Heap *This) {
         if (h->mtl) {   /* ml1145: every placed resource held a reference, so none is left; ml1148: but the GPU may still hold them */
             struct mad_device *hd = h->device; int queued = 0;
             InterlockedExchangeAdd64(&g_mheap_bytes, -(LONG64)h->msize);   /* madeira-bcd metal-gap: queued frees are counted apart (msize: the Metal heap's size) */
-            if (!h->mpad && ((h->desc.Flags & 0x1000) || (h->desc.Flags & 0x44) == 0x44))
-                mad_mhpool_note_retire(hd, h->mtl, h->msize);   /* madeira-m5 0.1.1005 mheap-pool */
             if (g_cb_unretained > 0 && hd) {
+                if (!h->mpad && ((h->desc.Flags & 0x1000) || (h->desc.Flags & 0x44) == 0x44))
+                    mad_mhpool_note_retire(hd, h->mtl, h->msize);   /* madeira-m5 0.1.1005/0.1.1008 mheap-pool */
                 mad_uret_push(hd, 0, h->mtl, NULL, 1);
                 mad_uret_reclaim(hd, 0);
             } else {
@@ -20261,7 +20261,12 @@ static ULONG STDMETHODCALLTYPE memheap_Release(ID3D12Heap *This) {
                     hd->mhret[hd->nmhret].heap = h->mtl; hd->mhret[hd->nmhret].serial = (UINT64)hd->gpu_serial; hd->mhret[hd->nmhret].mem = NULL; hd->mhret[hd->nmhret].obj = 0; hd->nmhret++; queued = 1;
                 }
                 LeaveCriticalSection(&hd->heap_lock);
-                if (!queued) { mad_unresident(hd, h->mtl); NSObject_release(h->mtl); }
+                if (queued) {
+                    if (!h->mpad && ((h->desc.Flags & 0x1000) || (h->desc.Flags & 0x44) == 0x44))
+                        mad_mhpool_note_retire(hd, h->mtl, h->msize);
+                } else {
+                    mad_unresident(hd, h->mtl); NSObject_release(h->mtl);
+                }
                 mad_mheap_reclaim(hd, 0);
             }
         }
@@ -29290,19 +29295,20 @@ static void mad_vt_present(struct mad_device *d, UINT64 presents) {
  * period at a time and is re-based when the game fell more than a period
  * behind: a slow frame is not paid for twice and a stall banks no credit. The
  * wait is NtDelayExecution (a timed kernel wait, 100 ns units), never a spin. */
-/* 0.1.1007 fps-cap-precise (default 0): on iOS, NtDelayExecution(FALSE, rel) sleeps via POSIX select(),
- * which XNU coalesces by ~1-2 ms. When fps-cap-precise = 1, sleep via NtDelayExecution up to 1.5 ms before
- * the deadline, then yield politely to wake right on the exact frame boundary without oversleep jitter. */
+/* 0.1.1007/0.1.1008 fps-cap-precise (default 0): sleep via NtDelayExecution up to 0.50 ms before the
+ * deadline (GXRenderThread runs at USER_INTERACTIVE with minimal XNU coalescing), finish down to 0.15 ms
+ * using 100 us kernel micro-sleeps (avoiding Sleep(0) yield-trap storms and ml1124 adaptive-yield penalties),
+ * then YieldProcessor for <= 0.15 ms for exact sub-microsecond frame-boundary wakeup at minimal CPU power. */
 static int g_fps_cap_precise = -1;
 static int mad_fps_cap_precise(struct mad_swapchain *s, LONG64 now) {
     typedef LONG (WINAPI *delay_fn)(BOOLEAN, const LARGE_INTEGER *);
     static delay_fn delay;
     static LONG looked;
-    LONG64 cap = g_xp.fps_cap, period, deadline, wait, lead, coarse_thresh;
+    LONG64 cap = g_xp.fps_cap, period, deadline, wait, lead, micro_thresh;
     if (g_fps_cap_precise < 0) {
         g_fps_cap_precise = mad_cfg_int_pe("fps-cap-precise", 0) > 0 ? 1 : 0;
         if (g_fps_cap_precise)
-            d3d12_log("[madeira-d3d12] 0.1.1007 fps-cap-precise = 1: sub-millisecond frame-cap wakeup active\n");
+            d3d12_log("[madeira-d3d12] 0.1.1008 fps-cap-precise = 1: low-power sub-millisecond frame-cap wakeup active\n");
     }
     if (!g_fps_cap_precise) return 0;
     if (cap < 10 || cap > 240 || g_xp.qpf <= 0) { s->cap_next = 0; return 1; }
@@ -29319,8 +29325,8 @@ static int mad_fps_cap_precise(struct mad_swapchain *s, LONG64 now) {
     }
     {
         LONG64 t0 = (LONG64)mad_tick();
-        lead = g_xp.qpf * 1500 / 1000000;          /* 1.5 ms kernel-timer coalescing guard */
-        coarse_thresh = g_xp.qpf * 250 / 1000000;  /* 0.25 ms Sleep(0) -> YieldProcessor handoff */
+        lead = g_xp.qpf * 500 / 1000000;          /* 0.50 ms USER_INTERACTIVE timer-wake guard */
+        micro_thresh = g_xp.qpf * 150 / 1000000;  /* 0.15 ms micro-sleep -> YieldProcessor handoff */
         if (wait > lead) {
             LONG64 sleep_ticks = wait - lead;
             if (delay) {
@@ -29334,9 +29340,15 @@ static int mad_fps_cap_precise(struct mad_swapchain *s, LONG64 now) {
         }
         for (;;) {
             LONG64 cur = (LONG64)mad_tick();
-            if (cur >= deadline) break;
-            if (deadline - cur > coarse_thresh) Sleep(0);
-            else YieldProcessor();
+            LONG64 rem = deadline - cur;
+            if (rem <= 0) break;
+            if (rem > micro_thresh && delay) {
+                LARGE_INTEGER step;
+                step.QuadPart = -1000;            /* 100 us kernel sleep (0 mW, no Sleep(0) yield storm) */
+                delay(FALSE, &step);
+            } else {
+                YieldProcessor();
+            }
         }
         InterlockedExchangeAdd64(&g_xp.t_cap, (LONG64)mad_tick() - t0);
         InterlockedIncrement64(&g_xp.n_cap);

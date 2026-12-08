@@ -1708,7 +1708,9 @@ void main_loop(void)
                     /* Night round 2026-11-11 (agent G2 S16; Call of Duty: Black Ops II M9HCPW: the program's entry stub idles 29 s and exits with 0x8000dead, and the
                      * log did not say what the thread waited on): the stuck-wait report below ran in desktop mode only. */
                     const char *sw = getenv("MADEIRA_STUCK_WAIT_DIAG");   /* 1: in a game session too, every 10 s the server names the object behind each wait that has been outstanding for more than 5 s ([srv-stuck]: the thread, the call, the object, whether it is signalled). Log only. unset/0: off. */
-                    qdump_on = (d && *d == '1');
+                    const char *ld = getenv("MADEIRA_LEAN_DIAG");
+                    int lean = (ld && *ld && strcmp(ld, "0") != 0);
+                    qdump_on = (d && *d == '1') && !lean;
                     stuck_on = (sw && *sw == '1' && !sw[1]);
                 }
                 if (qdump_on || stuck_on)

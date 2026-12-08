@@ -18,7 +18,7 @@ def check(desc: str, ok: bool) -> None:
     print(f"PASS: {desc}")
 
 
-check("BUILD-NUMBER is >= 1007", BUILD_NUM >= 1007)
+check("BUILD-NUMBER is >= 1008", BUILD_NUM >= 1008)
 
 check(
     "pso-drawn-set = 2 prebuilds new plain PSOs on D3D12PsoAsync without redundant lzlib drop/restore",
@@ -99,6 +99,7 @@ check(
     and 'getenv("MADEIRA_LEAN_DIAG")' in WINIOS_M
     and "madeira_pfx_async_enabled() ? 1 : 2" in M5_TURBO
     and 'mad_cfg_int_pe("fps-cap-precise", 0)' in PE
+    and "step.QuadPart = -1000;" in PE
     and "if (g_xp.fps_cap && !(flags & DXGI_PRESENT_TEST) && mad_fps_cap_precise((struct mad_swapchain *)T, (LONG64)t1)) return hr;" in PE,
 )
 
